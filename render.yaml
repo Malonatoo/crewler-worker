@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: crewler-worker
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: CREWLER_BOT_TOKEN
+        sync: false
+      - key: CREWLER_API_KEY
+        sync: false
+      - key: CREWLER_COOKIES_B64
+        sync: false

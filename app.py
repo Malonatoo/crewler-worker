@@ -1,0 +1,431 @@
+"""Crewler remote worker — دانلود از YouTube Music و ارسال با Bot API.
+
+این سرویس روی یک سرور همیشه‌روشن (Render/VPS) اجرا می‌شود. برنامهٔ ویندوز
+فقط انتخاب آهنگ‌ها را به این API می‌فرستد؛ توکن ربات و دانلود فایل‌ها
+هرگز روی کامپیوتر کاربر قرار نمی‌گیرند.
+
+متغیرهای محیطی:
+    CREWLER_BOT_TOKEN   توکن ربات (الزامی)
+    CREWLER_API_KEY     کلید دسترسی به این API (الزامی)
+    CREWLER_COOKIES_B64 کوکی‌های یوتیوب به‌صورت Base64 (اختیاری)
+    CREWLER_PROXY       پروکسی yt-dlp مثلاً http://127.0.0.1:8080 (اختیاری)
+    CREWLER_MAX_ITEMS   حداکثر تعداد آهنگ در هر کار (پیش‌فرض ۳۰۰)
+    PORT                پورت سرویس (پیش‌فرض ۷۸۶۰)
+"""
+
+from __future__ import annotations
+
+import base64
+import hmac
+import importlib.util
+import json
+import logging
+import os
+import queue
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import requests
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+VERSION = "1.0.0"
+MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
+API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
+BOT_TOKEN = os.environ.get("CREWLER_BOT_TOKEN", "").strip()
+PROXY = os.environ.get("CREWLER_PROXY", "").strip()
+BOT_API = "https://api.telegram.org/bot{token}/{method}"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+LOG = logging.getLogger("crewler.worker")
+
+
+def _load_worker():
+    candidates = [
+        Path(__file__).with_name("worker.py"),
+        Path(__file__).resolve().parent.parent / "worker" / "worker.py",
+    ]
+    for path in candidates:
+        if not path.exists():
+            continue
+        spec = importlib.util.spec_from_file_location("crewler_worker_core", path)
+        if not spec or not spec.loader:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    return None
+
+
+WORKER = _load_worker()
+PROCESSOR = WORKER.process_item if WORKER else None
+
+
+def _cookies_file() -> str:
+    raw = os.environ.get("CREWLER_COOKIES", "")
+    encoded = os.environ.get("CREWLER_COOKIES_B64", "")
+    if encoded and not raw:
+        try:
+            raw = base64.b64decode(encoded).decode("utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("CREWLER_COOKIES_B64 قابل خواندن نیست: %s", type(exc).__name__)
+            return ""
+    if not raw.strip():
+        return ""
+    path = Path(tempfile.gettempdir()) / "crewler_cookies.txt"
+    try:
+        path.write_text(raw, encoding="utf-8")
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        LOG.warning("نوشتن فایل کوکی ناموفق بود: %s", exc)
+        return ""
+    return str(path)
+
+
+COOKIES_PATH = _cookies_file()
+
+
+def _auth(x_api_key: str) -> None:
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="CREWLER_API_KEY روی سرور تنظیم نشده است.")
+    try:
+        valid = bool(x_api_key) and hmac.compare_digest(str(x_api_key), API_KEY)
+    except TypeError:
+        valid = False
+    if not valid:
+        raise HTTPException(status_code=401, detail="کلید API نامعتبر است.")
+
+
+def _redact(value) -> str:
+    """حذف توکن ربات از متن خطاها تا در پاسخ/لاگ لو نرود."""
+    text = str(value or "")
+    if BOT_TOKEN:
+        text = text.replace(BOT_TOKEN, "<bot-token>")
+    return text[:800]
+
+
+class SelectionRequest(BaseModel):
+    selection: dict | None = None
+    items: list[dict] | None = None
+    destination: dict | None = None
+    limit: int = Field(default=0, ge=0, le=MAX_ITEMS)
+    dry_run: bool = False
+
+
+app = FastAPI(title="Crewler Worker", version=VERSION)
+JOBS: dict[str, dict] = {}
+LOCK = threading.RLock()
+JOB_QUEUE: queue.Queue[str] = queue.Queue()
+
+
+def _prepare(req: SelectionRequest) -> tuple[list[dict], dict, bool]:
+    selection = req.selection if isinstance(req.selection, dict) else {}
+    items = selection.get("items")
+    if items is None:
+        items = req.items or []
+    items = [item for item in items if isinstance(item, dict)]
+    if req.limit:
+        items = items[: req.limit]
+    if not items:
+        raise HTTPException(status_code=400, detail="هیچ آهنگی در انتخاب وجود ندارد.")
+    if len(items) > MAX_ITEMS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"حداکثر {MAX_ITEMS} آهنگ در هر کار مجاز است.",
+        )
+
+    destination = selection.get("destination")
+    if not isinstance(destination, dict):
+        destination = {}
+    if isinstance(req.destination, dict):
+        destination = {**destination, **req.destination}
+    chat = str(destination.get("chat") or "").strip()
+    if not chat:
+        raise HTTPException(status_code=400, detail="کانال مقصد در انتخاب مشخص نیست.")
+    destination = {
+        "chat": chat,
+        "title": str(destination.get("title") or chat),
+    }
+    return items, destination, bool(req.dry_run)
+
+
+def _public(job: dict) -> dict:
+    return {
+        key: value
+        for key, value in job.items()
+        if not key.startswith("_") and key != "items"
+    }
+
+
+def _summary(results: list[dict]) -> dict:
+    summary: dict[str, int] = {}
+    for result in results:
+        status = str(result.get("status") or "unknown")
+        summary[status] = summary.get(status, 0) + 1
+    return summary
+
+
+def _set(job: dict, **values) -> None:
+    with LOCK:
+        job.update(values)
+
+
+def _run_job(job: dict) -> None:
+    items = job["items"]
+    chat_id = job["destination"]["chat"]
+    dry_run = job["dry_run"]
+    if PROCESSOR is None:
+        _set(job, state="error", error="worker.py روی سرور پیدا نشد.", finished=time.time())
+        return
+    if not BOT_TOKEN and not dry_run:
+        _set(job, state="error", error="CREWLER_BOT_TOKEN روی سرور تنظیم نشده است.",
+             finished=time.time())
+        return
+
+    options = SimpleNamespace(
+        proxy=PROXY,
+        cookies=COOKIES_PATH,
+        dry_run=dry_run,
+        keep_files="",
+    )
+    _set(job, state="running", started=time.time(), current=None)
+    LOG.info("job %s started: %s items, chat=%s", job["id"], len(items), chat_id)
+    try:
+        for index, item in enumerate(items, start=1):
+            if job["_cancel"].is_set():
+                _set(job, state="cancelled", finished=time.time(), current=None)
+                LOG.info("job %s cancelled", job["id"])
+                return
+            _set(job, current={
+                "index": index,
+                "title": str(item.get("title") or ""),
+                "artist": str(item.get("artist") or ""),
+            })
+            result = PROCESSOR(item, BOT_TOKEN, chat_id, options)
+            if not isinstance(result, dict):
+                result = {"status": "error", "error": "پاسخ worker معتبر نبود."}
+            elif result.get("error"):
+                result["error"] = _redact(result["error"])
+            with LOCK:
+                job["results"].append(result)
+                job["done"] = index
+                job["summary"] = _summary(job["results"])
+            LOG.info(
+                "job %s [%s/%s] %s: %s",
+                job["id"], index, len(items),
+                f"{item.get('artist', '')} - {item.get('title', '')}",
+                result.get("status"),
+            )
+            if result.get("status") == "uploaded":
+                time.sleep(1.2)
+        _set(job, state="done", finished=time.time(), current=None)
+        LOG.info("job %s done: %s", job["id"], job["summary"])
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("job %s failed: %s: %s", job["id"], type(exc).__name__, _redact(exc))
+        _set(job, state="error", error=_redact(exc), finished=time.time(), current=None)
+
+
+def _queue_loop() -> None:
+    while True:
+        job_id = JOB_QUEUE.get()
+        try:
+            with LOCK:
+                job = JOBS.get(job_id)
+            if not job:
+                continue
+            if job["state"] == "cancelled" or job["_cancel"].is_set():
+                _set(job, state="cancelled", finished=time.time())
+                continue
+            _run_job(job)
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("queue failed on job %s: %s: %s", job_id, type(exc).__name__, _redact(exc))
+            with LOCK:
+                failed = JOBS.get(job_id)
+            if failed:
+                _set(
+                    failed,
+                    state="error",
+                    error=_redact(exc),
+                    finished=time.time(),
+                    current=None,
+                )
+        finally:
+            JOB_QUEUE.task_done()
+
+
+threading.Thread(target=_queue_loop, name="crewler-worker-queue", daemon=True).start()
+
+
+@app.get("/")
+def root():
+    return {"ok": True, "service": "crewler-worker", "version": VERSION, "docs": "/docs"}
+
+
+@app.get("/health")
+def health():
+    with LOCK:
+        running = next(
+            (job["id"] for job in JOBS.values() if job.get("state") == "running"),
+            None,
+        )
+        total_jobs = len(JOBS)
+    return {
+        "ok": True,
+        "service": "crewler-worker",
+        "version": VERSION,
+        "ready": bool(API_KEY and BOT_TOKEN and PROCESSOR is not None),
+        "bot_configured": bool(BOT_TOKEN),
+        "api_key_configured": bool(API_KEY),
+        "cookies": bool(COOKIES_PATH),
+        "queue": JOB_QUEUE.qsize(),
+        "running": running,
+        "jobs": total_jobs,
+    }
+
+
+@app.get("/bot")
+def bot_info(
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+    chat_id: str = "",
+):
+    _auth(x_api_key)
+    if not BOT_TOKEN:
+        raise HTTPException(status_code=503, detail="CREWLER_BOT_TOKEN روی سرور تنظیم نشده است.")
+    try:
+        payload = requests.get(
+            BOT_API.format(token=BOT_TOKEN, method="getMe"),
+            timeout=20,
+        ).json()
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"ارتباط با Telegram ناموفق بود: {_redact(exc)}") from exc
+    if not payload.get("ok"):
+        raise HTTPException(
+            status_code=502,
+            detail=str(payload.get("description") or "توکن ربات معتبر نیست."),
+        )
+    result = payload.get("result") or {}
+    response = {
+        "ok": True,
+        "id": result.get("id"),
+        "username": result.get("username"),
+        "name": result.get("first_name"),
+    }
+    chat_id = str(chat_id or "").strip()
+    if chat_id:
+        try:
+            member = requests.get(
+                BOT_API.format(token=BOT_TOKEN, method="getChatMember"),
+                params={"chat_id": chat_id, "user_id": result.get("id")},
+                timeout=20,
+            ).json()
+        except (requests.RequestException, ValueError) as exc:
+            response["chat_error"] = f"بررسی دسترسی کانال ناموفق بود: {_redact(exc)}"
+            return response
+        if member.get("ok"):
+            status = (member.get("result") or {}).get("status")
+            response["chat_status"] = status
+            response["chat_admin"] = status in ("administrator", "creator")
+        else:
+            response["chat_error"] = str(member.get("description") or "کانال پیدا نشد.")
+    return response
+
+
+@app.post("/jobs", status_code=202)
+def create_job(
+    req: SelectionRequest,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    _auth(x_api_key)
+    if PROCESSOR is None:
+        raise HTTPException(status_code=503, detail="worker.py روی سرور پیدا نشد.")
+    items, destination, dry_run = _prepare(req)
+    if not BOT_TOKEN and not dry_run:
+        raise HTTPException(status_code=503, detail="CREWLER_BOT_TOKEN روی سرور تنظیم نشده است.")
+
+    job_id = uuid.uuid4().hex[:12]
+    job = {
+        "id": job_id,
+        "state": "queued",
+        "created": time.time(),
+        "started": None,
+        "finished": None,
+        "total": len(items),
+        "done": 0,
+        "destination": destination,
+        "dry_run": dry_run,
+        "current": None,
+        "results": [],
+        "summary": {},
+        "error": "",
+        "items": items,
+        "_cancel": threading.Event(),
+    }
+    with LOCK:
+        JOBS[job_id] = job
+        finished = [
+            key for key, value in JOBS.items()
+            if value.get("state") not in ("queued", "running")
+        ]
+        for key in sorted(finished, key=lambda item: JOBS[item]["created"])[:-30]:
+            JOBS.pop(key, None)
+    JOB_QUEUE.put(job_id)
+    LOG.info("job %s queued: %s items", job_id, len(items))
+    return {"ok": True, "job_id": job_id, "state": "queued", "total": len(items)}
+
+
+@app.get("/jobs")
+def list_jobs(x_api_key: str = Header(default="", alias="X-API-Key")):
+    _auth(x_api_key)
+    with LOCK:
+        rows = sorted(JOBS.values(), key=lambda item: item["created"], reverse=True)
+        return {
+            "ok": True,
+            "jobs": [
+                {
+                    "id": job["id"],
+                    "state": job["state"],
+                    "created": job["created"],
+                    "total": job["total"],
+                    "done": job["done"],
+                    "summary": job["summary"],
+                }
+                for job in rows[:30]
+            ],
+        }
+
+
+@app.get("/jobs/{job_id}")
+def job_status(
+    job_id: str,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    _auth(x_api_key)
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="کار پیدا نشد.")
+        return {"ok": True, "job": _public(job)}
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel_job(
+    job_id: str,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    _auth(x_api_key)
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="کار پیدا نشد.")
+        job["_cancel"].set()
+        if job["state"] == "queued":
+            job["state"] = "cancelled"
+            job["finished"] = time.time()
+        return {"ok": True, "job": _public(job)}
