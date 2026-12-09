@@ -146,7 +146,7 @@ def _bot_me(bot: dict, ttl: float = 600.0) -> dict:
             "telegram_id": result.get("id"),
         }
     else:
-        info = {"error": str(payload.get("description") or "توکن ربات معتبر نیست.")[:200]}
+        info = {"error": str(payload.get("description") or "ارتباط با Telegram برقرار نشد یا توکن ربات معتبر نیست.")[:200]}
     with _BOT_LOCK:
         _BOT_CACHE[bot["id"]] = (now, info)
     return info

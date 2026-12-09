@@ -7,8 +7,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# yt-dlp needs a JavaScript runtime (Deno) to solve YouTube's nsig/challenge
-# and to run the external JS components shipped by yt-dlp-ejs.
+# yt-dlp needs a JavaScript runtime (Deno) to solve YouTube's challenges and
+# to run the external JS components shipped in the yt-dlp-ejs package.
 RUN curl -fsSL -o /tmp/deno.zip \
         https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip \
     && unzip -q -o /tmp/deno.zip -d /usr/local/bin \
