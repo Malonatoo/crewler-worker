@@ -9,6 +9,12 @@ services:
     envVars:
       - key: CREWLER_BOT_TOKEN
         sync: false
+      - key: CREWLER_BOTS
+        sync: false
+      - key: CREWLER_DEFAULT_BOT
+        sync: false
+      - key: CREWLER_BOT_LABEL
+        sync: false
       - key: CREWLER_API_KEY
         sync: false
       - key: CREWLER_COOKIES_B64
