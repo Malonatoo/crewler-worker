@@ -310,6 +310,32 @@ def _ydl_options(workdir: Path, proxy: str, cookies: str, client: str | None) ->
     return options
 
 
+DEFAULT_CLIENTS = (
+    "tv_samsung",
+    "visionos",
+    "web_embedded",
+    "mweb",
+    "android_vr",
+    "android",
+    "web_safari",
+)
+
+
+def _client_order() -> list[str | None]:
+    """کلاینت‌های yt-dlp که به ترتیب امتحان می‌شوند.
+
+    با متغیر محیطی CREWLER_YT_CLIENTS می‌توان فهرست را بدون تغییر کد عوض کرد
+    (مثلاً ``tv_samsung,visionos``). None یعنی تنظیم پیش‌فرض خود yt-dlp.
+    """
+    raw = os.environ.get("CREWLER_YT_CLIENTS", "").strip()
+    if raw:
+        clients = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        clients = list(DEFAULT_CLIENTS)
+    order: list[str | None] = [None, *clients]
+    return list(dict.fromkeys(order))
+
+
 def download_audio(candidate: dict, workdir: Path, proxy: str = "", cookies: str = "") -> tuple[Path, dict]:
     if yt_dlp is None:
         raise RuntimeError("yt-dlp نصب نیست؛ ابتدا «pip install -U yt-dlp» را اجرا کنید.")
@@ -320,7 +346,7 @@ def download_audio(candidate: dict, workdir: Path, proxy: str = "", cookies: str
     if video_id:
         urls.append(f"https://www.youtube.com/watch?v={video_id}")
     errors = []
-    for client in (None, "android", "web_safari"):
+    for client in _client_order():
         for url in dict.fromkeys(urls):
             try:
                 with yt_dlp.YoutubeDL(_ydl_options(workdir, proxy, cookies, client)) as ydl:
