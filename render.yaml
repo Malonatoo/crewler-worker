@@ -15,6 +15,8 @@ services:
         sync: false
       - key: CREWLER_BOT_LABEL
         sync: false
+      - key: CREWLER_ALLOW_CLIENT_TOKENS
+        sync: false
       - key: CREWLER_API_KEY
         sync: false
       - key: CREWLER_COOKIES_B64

@@ -9,6 +9,7 @@
     CREWLER_DEFAULT_BOT شناسهٔ ربات پیش‌فرض وقتی چند ربات تنظیم شده‌اند (اختیاری)
     CREWLER_BOT_TOKEN   توکن یک ربات (حالت تک‌ربات/سازگاری با نسخهٔ قبل)
     CREWLER_BOT_LABEL   نام نمایشی ربات تک‌نفره (اختیاری)
+    CREWLER_ALLOW_CLIENT_TOKENS  اجازهٔ دریافت توکن از برنامه برای هر کار (پیش‌فرض خاموش)
     CREWLER_API_KEY     کلید دسترسی به این API (الزامی)
     CREWLER_COOKIES_B64 کوکی‌های یوتیوب به‌صورت Base64 (اختیاری)
     CREWLER_PROXY       پروکسی yt-dlp مثلاً http://127.0.0.1:8080 (اختیاری)
@@ -37,11 +38,15 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
 API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
 PROXY = os.environ.get("CREWLER_PROXY", "").strip()
 BOT_API = "https://api.telegram.org/bot{token}/{method}"
+ALLOW_CLIENT_TOKENS = os.environ.get(
+    "CREWLER_ALLOW_CLIENT_TOKENS", ""
+).strip().lower() in ("1", "true", "yes", "on")
+TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -124,13 +129,37 @@ def _get_bot(bot_id: str = "") -> dict | None:
     return None
 
 
-def _bot_me(bot: dict, ttl: float = 600.0) -> dict:
+def _clean_token(value) -> str:
+    return str(value or "").strip()[:200]
+
+
+def _client_token_allowed() -> bool:
+    return bool(ALLOW_CLIENT_TOKENS)
+
+
+def _check_client_token(token: str) -> str:
+    """اعتبارسنجی توکن ارسالی برنامه؛ بدون هیچ لاگ یا ذخیره‌سازی."""
+    value = _clean_token(token)
+    if not value:
+        return ""
+    if not _client_token_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="ارسال توکن از برنامه روی این سرور فعال نیست (CREWLER_ALLOW_CLIENT_TOKENS).",
+        )
+    if not TOKEN_RE.match(value):
+        raise HTTPException(status_code=400, detail="قالب توکن ربات نامعتبر است.")
+    return value
+
+
+def _bot_me(bot: dict, ttl: float = 600.0, cache: bool = True) -> dict:
     """getMe با کش کوتاه؛ توکن هرگز در پاسخ قرار نمی‌گیرد."""
     now = time.time()
-    with _BOT_LOCK:
-        cached = _BOT_CACHE.get(bot["id"])
-    if cached and now - cached[0] < ttl:
-        return cached[1]
+    if cache:
+        with _BOT_LOCK:
+            cached = _BOT_CACHE.get(bot["id"])
+        if cached and now - cached[0] < ttl:
+            return cached[1]
     try:
         payload = requests.get(
             BOT_API.format(token=bot["token"], method="getMe"),
@@ -147,8 +176,9 @@ def _bot_me(bot: dict, ttl: float = 600.0) -> dict:
         }
     else:
         info = {"error": str(payload.get("description") or "ارتباط با Telegram برقرار نشد یا توکن ربات معتبر نیست.")[:200]}
-    with _BOT_LOCK:
-        _BOT_CACHE[bot["id"]] = (now, info)
+    if cache:
+        with _BOT_LOCK:
+            _BOT_CACHE[bot["id"]] = (now, info)
     return info
 
 
@@ -212,12 +242,17 @@ def _auth(x_api_key: str) -> None:
         raise HTTPException(status_code=401, detail="کلید API نامعتبر است.")
 
 
-def _redact(value) -> str:
-    """حذف توکن ربات‌ها از متن خطاها تا در پاسخ/لاگ لو نرود."""
+def _redact(value, extra=()) -> str:
+    """حذف توکن ربات‌ها (سروری و موقتِ کار) از متن خطاها."""
     text = str(value or "")
-    for bot in BOTS:
-        if bot.get("token"):
-            text = text.replace(bot["token"], "<bot-token>")
+    secrets = [bot.get("token") or "" for bot in BOTS]
+    if isinstance(extra, str):
+        secrets.append(extra)
+    else:
+        secrets.extend(str(item or "") for item in extra)
+    for token in secrets:
+        if token and token in text:
+            text = text.replace(token, "<bot-token>")
     return text[:800]
 
 
@@ -226,6 +261,7 @@ class SelectionRequest(BaseModel):
     items: list[dict] | None = None
     destination: dict | None = None
     bot_id: str = ""
+    bot_token: str = ""
     limit: int = Field(default=0, ge=0, le=MAX_ITEMS)
     dry_run: bool = False
 
@@ -293,8 +329,10 @@ def _run_job(job: dict) -> None:
     items = job["items"]
     chat_id = job["destination"]["chat"]
     dry_run = job["dry_run"]
-    bot = _resolve_bot(job.get("bot_id") or "")
-    token = str((bot or {}).get("token") or "")
+    token = str(job.get("_token") or "")
+    if not token:
+        bot = _resolve_bot(job.get("bot_id") or "")
+        token = str((bot or {}).get("token") or "")
     if PROCESSOR is None:
         _set(job, state="error", error="worker.py روی سرور پیدا نشد.", finished=time.time())
         return
@@ -314,7 +352,11 @@ def _run_job(job: dict) -> None:
         keep_files="",
     )
     _set(job, state="running", started=time.time(), current=None)
-    LOG.info("job %s started: %s items, chat=%s", job["id"], len(items), chat_id)
+    LOG.info(
+        "job %s started: %s items, chat=%s, bot=%s (%s)",
+        job["id"], len(items), chat_id,
+        job.get("bot_id") or "-", job.get("bot_source") or "server",
+    )
     try:
         for index, item in enumerate(items, start=1):
             if job["_cancel"].is_set():
@@ -330,7 +372,7 @@ def _run_job(job: dict) -> None:
             if not isinstance(result, dict):
                 result = {"status": "error", "error": "پاسخ worker معتبر نبود."}
             elif result.get("error"):
-                result["error"] = _redact(result["error"])
+                result["error"] = _redact(result["error"], token)
             with LOCK:
                 job["results"].append(result)
                 job["done"] = index
@@ -346,8 +388,8 @@ def _run_job(job: dict) -> None:
         _set(job, state="done", finished=time.time(), current=None)
         LOG.info("job %s done: %s", job["id"], job["summary"])
     except Exception as exc:  # noqa: BLE001
-        LOG.error("job %s failed: %s: %s", job["id"], type(exc).__name__, _redact(exc))
-        _set(job, state="error", error=_redact(exc), finished=time.time(), current=None)
+        LOG.error("job %s failed: %s: %s", job["id"], type(exc).__name__, _redact(exc, token))
+        _set(job, state="error", error=_redact(exc, token), finished=time.time(), current=None)
 
 
 def _queue_loop() -> None:
@@ -375,6 +417,11 @@ def _queue_loop() -> None:
                     current=None,
                 )
         finally:
+            with LOCK:
+                finished_job = JOBS.get(job_id)
+                if finished_job:
+                    # توکن موقت کار بعد از پایان از حافظه پاک می‌شود.
+                    finished_job.pop("_token", None)
             JOB_QUEUE.task_done()
 
 
@@ -398,10 +445,11 @@ def health():
         "ok": True,
         "service": "crewler-worker",
         "version": VERSION,
-        "ready": bool(API_KEY and BOTS and PROCESSOR is not None),
+        "ready": bool(API_KEY and (BOTS or ALLOW_CLIENT_TOKENS) and PROCESSOR is not None),
         "bot_configured": bool(BOTS),
         "bots": len(BOTS),
         "default_bot": DEFAULT_BOT_ID,
+        "client_tokens": ALLOW_CLIENT_TOKENS,
         "api_key_configured": bool(API_KEY),
         "cookies": bool(COOKIES_PATH),
         "queue": JOB_QUEUE.qsize(),
@@ -426,17 +474,30 @@ def list_bots(x_api_key: str = Header(default="", alias="X-API-Key")):
 @app.get("/bot")
 def bot_info(
     x_api_key: str = Header(default="", alias="X-API-Key"),
+    x_bot_token: str = Header(default="", alias="X-Bot-Token"),
     chat_id: str = "",
     bot_id: str = "",
 ):
     _auth(x_api_key)
-    bot = _resolve_bot(bot_id)
-    if not bot:
-        raise HTTPException(status_code=503, detail="ربات انتخاب‌شده روی سرور تنظیم نشده است.")
+    client_token = _check_client_token(x_bot_token)
+    if client_token:
+        # توکن فقط برای همین درخواست استفاده می‌شود؛ نه کش می‌شود نه ذخیره.
+        bot = {
+            "id": str(bot_id or "")[:48],
+            "label": "",
+            "token": client_token,
+        }
+    else:
+        bot = _resolve_bot(bot_id)
+        if not bot:
+            raise HTTPException(
+                status_code=503,
+                detail="ربات انتخاب‌شده روی سرور تنظیم نشده است.",
+            )
     token = bot["token"]
-    info = _bot_me(bot)
+    info = _bot_me(bot, cache=not client_token)
     if info.get("error"):
-        raise HTTPException(status_code=502, detail=str(info["error"]))
+        raise HTTPException(status_code=502, detail=_redact(info["error"], token))
     result = {
         "id": info.get("telegram_id"),
         "username": info.get("username") or "",
@@ -446,6 +507,7 @@ def bot_info(
         "ok": True,
         "bot_id": bot["id"],
         "bot_label": bot["label"],
+        "bot_source": "app" if client_token else "server",
         "id": result.get("id"),
         "username": result.get("username"),
         "name": result.get("name"),
@@ -459,7 +521,7 @@ def bot_info(
                 timeout=20,
             ).json()
         except (requests.RequestException, ValueError) as exc:
-            response["chat_error"] = f"بررسی دسترسی کانال ناموفق بود: {_redact(exc)}"
+            response["chat_error"] = f"بررسی دسترسی کانال ناموفق بود: {_redact(exc, token)}"
             return response
         if member.get("ok"):
             status = (member.get("result") or {}).get("status")
@@ -480,19 +542,28 @@ def create_job(
         raise HTTPException(status_code=503, detail="worker.py روی سرور پیدا نشد.")
     items, destination, dry_run = _prepare(req)
     requested_bot = str(req.bot_id or destination.get("bot_id") or "").strip()
-    bot = _resolve_bot(requested_bot)
-    if bot is None:
-        if requested_bot:
-            raise HTTPException(
-                status_code=400,
-                detail=f"ربات «{requested_bot}» روی سرور تنظیم نشده است.",
-            )
-        if not dry_run:
-            raise HTTPException(
-                status_code=503,
-                detail="هیچ رباتی روی سرور تنظیم نشده است (CREWLER_BOTS یا CREWLER_BOT_TOKEN).",
-            )
-        bot = {"id": "", "label": "", "token": ""}
+    client_token = _check_client_token(req.bot_token)
+    if client_token:
+        # توکن برنامه فقط در حافظهٔ همان کار می‌ماند و در پاسخ/لاگ دیده نمی‌شود.
+        bot = {
+            "id": requested_bot or "app-bot",
+            "label": "ربات برنامه",
+            "token": client_token,
+        }
+    else:
+        bot = _resolve_bot(requested_bot)
+        if bot is None:
+            if requested_bot:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"ربات «{requested_bot}» روی سرور تنظیم نشده است.",
+                )
+            if not dry_run:
+                raise HTTPException(
+                    status_code=503,
+                    detail="هیچ رباتی روی سرور تنظیم نشده است (CREWLER_BOTS یا CREWLER_BOT_TOKEN).",
+                )
+            bot = {"id": "", "label": "", "token": ""}
     destination["bot_id"] = bot["id"]
     if not dry_run and not bot.get("token"):
         raise HTTPException(status_code=503, detail="توکن ربات انتخاب‌شده خالی است.")
@@ -509,6 +580,7 @@ def create_job(
         "destination": destination,
         "bot_id": bot["id"],
         "bot_label": bot["label"],
+        "bot_source": "app" if client_token else "server",
         "dry_run": dry_run,
         "current": None,
         "results": [],
@@ -516,6 +588,7 @@ def create_job(
         "error": "",
         "items": items,
         "_cancel": threading.Event(),
+        "_token": client_token,
     }
     with LOCK:
         JOBS[job_id] = job
