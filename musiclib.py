@@ -646,40 +646,55 @@ def _deezer_expand(kind: str, item_id: str) -> dict:
 
 
 # -------------------------------------------------------------- SoundCloud
+_SOUNDCLOUD_PATTERNS = (
+    r'client_id\s*[:=]\s*["\']([A-Za-z0-9]{20,})',
+    r'clientId\s*[:=]\s*["\']([A-Za-z0-9]{20,})',
+    r'"client_id"\s*:\s*"([A-Za-z0-9]{20,})"',
+    r'client_id=([A-Za-z0-9]{20,})',
+)
+_SOUNDCLOUD_ASSET = re.compile(r'<script[^>]+src="([^"]+)"')
+
+
+def _soundcloud_scan(text: str) -> str:
+    for pattern in _SOUNDCLOUD_PATTERNS:
+        found = re.findall(pattern, text or "")
+        if found:
+            return found[0]
+    return ""
+
+
 def _soundcloud_client_id() -> str:
     with _LOCK:
         if _SOUNDCLOUD_CLIENT["value"] and _SOUNDCLOUD_CLIENT["expires"] > time.time() + 60:
             return _SOUNDCLOUD_CLIENT["value"]
     try:
-        response = _SESSION.get(SOUNDCLOUD_WEB + "/", timeout=20, headers=_BROWSER_HEADERS)
+        response = _SESSION.get(SOUNDCLOUD_WEB + "/", timeout=25, headers=_BROWSER_HEADERS)
         response.raise_for_status()
     except requests.RequestException as exc:
         raise MusicError(f"اتصال به SoundCloud برقرار نشد: {exc}") from exc
     html = response.text or ""
-    matches = re.findall(r'client_id["\']?\s*[:=]\s*["\']([A-Za-z0-9]{20,})', html)
-    if not matches:
-        assets = re.findall(r'<script[^>]+src="([^"]+)"', html)
-        for asset in assets[:8]:
+    client_id = _soundcloud_scan(html)
+    if not client_id:
+        assets = []
+        for asset in _SOUNDCLOUD_ASSET.findall(html):
             if asset.startswith("//"):
                 asset = "https:" + asset
             elif asset.startswith("/"):
                 asset = SOUNDCLOUD_WEB + asset
-            if not asset.startswith("https://"):
-                continue
+            if asset.startswith("https://") and asset not in assets:
+                assets.append(asset)
+        for asset in assets[:24]:
             try:
                 sub = _SESSION.get(asset, timeout=15, headers=_BROWSER_HEADERS)
                 if sub.status_code != 200:
                     continue
-                matches = re.findall(
-                    r'client_id["\']?\s*[:=]\s*["\']([A-Za-z0-9]{20,})', sub.text or ""
-                )
-                if matches:
+                client_id = _soundcloud_scan(sub.text or "")
+                if client_id:
                     break
             except requests.RequestException:
                 continue
-    if not matches:
+    if not client_id:
         raise MusicError("شناسهٔ عمومی SoundCloud پیدا نشد؛ کمی بعد دوباره تلاش کنید.")
-    client_id = matches[0]
     with _LOCK:
         _SOUNDCLOUD_CLIENT["value"] = client_id
         _SOUNDCLOUD_CLIENT["expires"] = time.time() + 3600
