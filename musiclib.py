@@ -44,11 +44,20 @@ DEEZER_API = "https://api.deezer.com"
 SOUNDCLOUD_WEB = "https://soundcloud.com"
 SOUNDCLOUD_API = "https://api-v2.soundcloud.com"
 YTMUSIC_API = "https://music.youtube.com/youtubei/v1/search"
+YTMUSIC_BROWSE = "https://music.youtube.com/youtubei/v1/browse"
 YTMUSIC_KEY = "AIzaSyC9XL3ZjWddXya6X74dJoCTLtOdUxauQ"
 YTMUSIC_CLIENT_VERSION = "1.20241104.01.00"
 YTMUSIC_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA=="
+YTMUSIC_ALBUMS_PARAMS = "EgWKAQIYAWoMEA4QChADEAQQCRAF"
 
 APPLE_LIMITS = (10, 25, 50, 100)
+# جستجو دیگر به سقف ۲۵/۵۰ محدود نیست؛ این سقف فقط برای جلوگیری از مصرف
+# بی‌رویهٔ حافظه و درخواست‌های بی‌پایان است. هر سرویس خودش ممکن است تعداد
+# کمتری برگرداند (مثلاً iTunes حداکثر ۲۰۰ مورد در هر نوع می‌دهد).
+SEARCH_MAX = 1000
+SEARCH_PAGE = 50
+APPLE_SEARCH_MAX = 200
+YTMUSIC_MAX_PAGES = 20
 SPOTIFY_MARKETS = {
     "us", "gb", "de", "fr", "tr", "ae", "ca", "au", "br", "jp", "kr",
     "in", "it", "es", "nl", "se", "no", "dk", "fi", "pl", "mx", "ar",
@@ -136,6 +145,78 @@ def _apple_limit(limit: int) -> int:
 def _spotify_market(country: str) -> str:
     value = (country or "us").lower()
     return value.upper() if value in SPOTIFY_MARKETS else "US"
+
+
+def _search_limit(limit: int) -> int:
+    """۰ یا مقدار منفی یعنی «همهٔ نتایج موجود» (تا سقف ایمنی)."""
+    try:
+        value = int(limit or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        return SEARCH_MAX
+    return max(1, min(value, SEARCH_MAX))
+
+
+def _match_text(value: str) -> str:
+    value = _clean(value).casefold()
+    value = re.sub(r"[\u200e\u200f\u202a-\u202e\ufeff]", "", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _rank_items(rows: list[dict], query: str) -> list[dict]:
+    wanted = _match_text(query)
+    if not wanted:
+        return rows
+
+    def score(row: dict) -> tuple:
+        title = _match_text(row.get("title"))
+        artist = _match_text(row.get("artist"))
+        album = _match_text(row.get("album"))
+        title_score = 4 if title == wanted else 3 if title.startswith(wanted) else 1 if wanted in title else 0
+        artist_score = 3 if artist == wanted else 2 if wanted in artist else 0
+        album_score = 2 if album == wanted else 1 if wanted in album else 0
+        return (max(title_score, artist_score, album_score), title_score, artist_score)
+
+    return sorted(rows, key=score, reverse=True)
+
+
+def _search_bundle(title: str, albums: list[dict], tracks: list[dict],
+                   warning: str = "", query: str = "", rank: bool = True) -> dict:
+    """نتیجهٔ جستجو را به آلبوم‌ها و آهنگ‌ها جدا می‌کند.
+
+    ``items`` برای سازگاری با نسخه‌های قدیمی همچنان ترکیب هر دو است؛ رابط
+    کاربری جدید از ``albums`` و ``tracks`` برای نمایش تفکیک‌شده استفاده می‌کند.
+    """
+    albums = [row for row in albums if isinstance(row, dict)]
+    tracks = [row for row in tracks if isinstance(row, dict)]
+    if query and rank:
+        albums = _rank_items(albums, query)
+        tracks = _rank_items(tracks, query)
+    return {
+        "ok": True,
+        "title": title,
+        "items": albums + tracks,
+        "albums": albums,
+        "tracks": tracks,
+        "warning": warning,
+    }
+
+
+def _dedupe_items(rows: list[dict], *, kind: str = "") -> list[dict]:
+    result: list[dict] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        if kind and row.get("kind") != kind:
+            continue
+        key = str(row.get("key") or f"{row.get('provider')}:{row.get('kind')}:{row.get('id')}")
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(row)
+    return result
 
 
 def _http_error(response: requests.Response) -> str:
@@ -334,25 +415,111 @@ def _apple_feed(name: str, country: str, limit: int) -> dict:
     return {"ok": True, "items": items[:limit], "warning": ""}
 
 
-def _apple_search(query: str, country: str, limit: int) -> dict:
-    data = _get_json(
-        ITUNES_SEARCH,
-        {
-            "term": query,
-            "media": "music",
-            "entity": "song",
-            "country": (country or "us").lower(),
-            "limit": max(1, min(int(limit or 25), 50)),
-        },
-        timeout=20,
-        retries=2,
+def _apple_lookup(entity: str, term: str, country: str, limit: int,
+                  *, by_id: bool = False) -> list[dict]:
+    size = max(1, min(int(limit or APPLE_SEARCH_MAX), APPLE_SEARCH_MAX))
+    params = {
+        "entity": entity,
+        "country": (country or "us").lower(),
+        "limit": size,
+    }
+    if by_id:
+        params["id"] = str(term)
+        url = ITUNES_LOOKUP
+    else:
+        params["term"] = term
+        params["media"] = "music"
+        url = ITUNES_SEARCH
+    data = _get_json(url, params, timeout=20, retries=2)
+    if entity == "album":
+        rows = [
+            row for row in (data.get("results") or [])
+            if row.get("wrapperType") == "collection"
+            and (row.get("collectionType") or "").lower() in ("album", "compilation")
+        ]
+        return [item for item in (_apple_item(row, "album") for row in rows) if item.get("id")]
+    if entity == "song":
+        rows = [
+            row for row in (data.get("results") or [])
+            if row.get("wrapperType") == "track" and row.get("kind") == "song"
+        ]
+        return [item for item in (_apple_item(row, "track") for row in rows) if item.get("id")]
+    rows = (data.get("results") or [])
+    return [row for row in rows if row.get("artistId") or row.get("artistName")]
+
+
+def _apple_artist_id(query: str, country: str) -> str:
+    """اگر عبارت جستجو نام یک خواننده باشد شناسهٔ او را برمی‌گرداند."""
+    try:
+        rows = _apple_lookup("musicArtist", query, country, 10)
+    except MusicError:
+        return ""
+    wanted = _match_text(query)
+    if not wanted:
+        return ""
+    exact = ""
+    partial = ""
+    for row in rows:
+        name = _match_text(row.get("artistName"))
+        artist_id = str(row.get("artistId") or "")
+        if not artist_id or not name:
+            continue
+        if name == wanted:
+            return artist_id
+        if not exact and (wanted in name or name in wanted):
+            exact = artist_id
+        if not partial and all(part in name for part in wanted.split()):
+            partial = artist_id
+    return exact or partial
+
+
+def _apple_search_all(query: str, country: str, limit: int, mode: str) -> dict:
+    cap = _search_limit(limit)
+    albums: list[dict] = []
+    tracks: list[dict] = []
+    warning = ""
+    want_albums = mode in ("all", "album")
+    want_tracks = mode in ("all", "track")
+    term_albums: list[dict] = []
+    term_tracks: list[dict] = []
+    if want_albums:
+        try:
+            term_albums = _apple_lookup("album", query, country, cap)
+        except MusicError as exc:
+            warning = f"آلبوم‌های Apple در دسترس نبودند: {exc}"
+    if want_tracks:
+        try:
+            term_tracks = _apple_lookup("song", query, country, cap)
+        except MusicError as exc:
+            warning = (warning + " " if warning else "") + f"آهنگ‌های Apple در دسترس نبودند: {exc}"
+    artist_id = _apple_artist_id(query, country)
+    lookup_albums: list[dict] = []
+    lookup_tracks: list[dict] = []
+    if artist_id and want_albums:
+        try:
+            lookup_albums = _apple_lookup(
+                "album", artist_id, country, APPLE_SEARCH_MAX, by_id=True
+            )
+        except MusicError:
+            pass
+    if artist_id and want_tracks:
+        try:
+            lookup_tracks = _apple_lookup(
+                "song", artist_id, country, APPLE_SEARCH_MAX, by_id=True
+            )
+        except MusicError:
+            pass
+    # اگر نام دقیقاً یک خوانندهٔ شناخته‌شده باشد، lookup او (آلبوم/آهنگ‌های
+    # واقعی) را اول می‌آوریم. برای جستجوی نام آهنگ، نتایج متنی اولویت دارند.
+    strong_artist = len(lookup_albums) >= 2 or len(lookup_tracks) >= 5
+    albums = (lookup_albums + term_albums) if strong_artist else (term_albums + lookup_albums)
+    tracks = (lookup_tracks + term_tracks) if strong_artist else (term_tracks + lookup_tracks)
+    albums = _dedupe_items(albums, kind="album")[:cap if want_albums else 0]
+    tracks = _dedupe_items(tracks, kind="track")[:cap if want_tracks else 0]
+    return _search_bundle(
+        f"جستجوی Apple Music: {query}", albums, tracks, warning, query,
+        rank=not strong_artist,
     )
-    rows = [
-        row for row in (data.get("results") or [])
-        if row.get("wrapperType") == "track" and row.get("kind") == "song"
-    ]
-    items = [_apple_item(row, "track") for row in rows]
-    return {"ok": True, "items": [item for item in items if item.get("id")], "warning": ""}
 
 
 def _apple_expand(kind: str, item_id: str, country: str) -> dict:
@@ -517,20 +684,51 @@ def _spotify_feed(name: str, country: str, limit: int, config: dict) -> dict:
     return {"ok": True, "items": items, "warning": ""}
 
 
-def _spotify_search(query: str, country: str, limit: int, config: dict) -> dict:
-    data = _spotify_get(
-        "/search",
-        {
-            "q": query,
-            "type": "track",
-            "market": _spotify_market(country),
-            "limit": max(1, min(int(limit or 25), 50)),
-        },
-        config,
-    )
-    rows = (data.get("tracks") or {}).get("items") or []
-    items = [item for item in (_spotify_track(row) for row in rows) if item]
-    return {"ok": True, "items": items, "warning": ""}
+def _spotify_search_all(query: str, country: str, limit: int, config: dict,
+                        mode: str) -> dict:
+    cap = _search_limit(limit)
+    want_albums = mode in ("all", "album")
+    want_tracks = mode in ("all", "track")
+    types = ",".join([kind for kind, wanted in (("album", want_albums), ("track", want_tracks)) if wanted])
+    albums: list[dict] = []
+    tracks: list[dict] = []
+    offset = 0
+    total_albums = 0
+    total_tracks = 0
+    while offset < cap and len(albums) < cap and len(tracks) < cap:
+        data = _spotify_get(
+            "/search",
+            {
+                "q": query,
+                "type": types,
+                "market": _spotify_market(country),
+                "limit": SEARCH_PAGE,
+                "offset": offset,
+            },
+            config,
+        )
+        album_block = data.get("albums") or {}
+        track_block = data.get("tracks") or {}
+        total_albums = int(album_block.get("total") or 0)
+        total_tracks = int(track_block.get("total") or 0)
+        album_rows = album_block.get("items") or []
+        track_rows = track_block.get("items") or []
+        albums.extend(
+            item for item in (_spotify_album(row) for row in album_rows if row and row.get("id")) if item
+        )
+        tracks.extend(
+            item for item in (_spotify_track(row) for row in track_rows if row and row.get("id")) if item
+        )
+        if not album_rows and not track_rows:
+            break
+        offset += SEARCH_PAGE
+        if (want_albums and not want_tracks and offset >= min(total_albums or 0, cap)) or (
+            want_tracks and not want_albums and offset >= min(total_tracks or 0, cap)
+        ):
+            break
+    albums = _dedupe_items(albums, kind="album")[:cap if want_albums else 0]
+    tracks = _dedupe_items(tracks, kind="track")[:cap if want_tracks else 0]
+    return _search_bundle(f"جستجوی Spotify: {query}", albums, tracks, "", query)
 
 
 def _spotify_expand(kind: str, item_id: str, country: str, config: dict) -> dict:
@@ -620,16 +818,38 @@ def _deezer_feed(name: str, limit: int) -> dict:
     return {"ok": True, "items": items, "warning": ""}
 
 
-def _deezer_search(query: str, limit: int) -> dict:
-    data = _get_json(
-        f"{DEEZER_API}/search/track",
-        {"q": query, "limit": max(1, min(int(limit or 25), 50))},
-        timeout=20,
-        retries=2,
-    )
-    rows = data.get("data") or []
-    items = [item for item in (_deezer_track(row) for row in rows) if item]
-    return {"ok": True, "items": items, "warning": ""}
+def _deezer_search_all(query: str, limit: int, mode: str) -> dict:
+    cap = _search_limit(limit)
+    albums: list[dict] = []
+    tracks: list[dict] = []
+    warning = ""
+    page_size = 100
+    wanted = [kind for kind in ("album", "track") if mode in ("all", kind)]
+    for kind in wanted:
+        endpoint = "album" if kind == "album" else "track"
+        mapper = _deezer_album if kind == "album" else _deezer_track
+        index = 0
+        target = albums if kind == "album" else tracks
+        while index < cap and len(target) < cap:
+            try:
+                data = _get_json(
+                    f"{DEEZER_API}/search/{endpoint}",
+                    {"q": query, "limit": page_size, "index": index},
+                    timeout=20,
+                    retries=2,
+                )
+            except MusicError as exc:
+                warning = (warning + " " if warning else "") + f"جستجوی {kind} Deezer ناموفق بود: {exc}"
+                break
+            rows = data.get("data") or []
+            total = int(data.get("total") or 0)
+            target.extend(item for item in (mapper(row) for row in rows) if item)
+            if not rows or (total and index + len(rows) >= total):
+                break
+            index += page_size
+    albums = _dedupe_items(albums, kind="album")[:cap if mode in ("all", "album") else 0]
+    tracks = _dedupe_items(tracks, kind="track")[:cap if mode in ("all", "track") else 0]
+    return _search_bundle(f"جستجوی Deezer: {query}", albums, tracks, warning, query)
 
 
 def _deezer_expand(kind: str, item_id: str) -> dict:
@@ -739,17 +959,79 @@ def _soundcloud_track(raw: dict) -> dict | None:
     )
 
 
-def _soundcloud_search(query: str, limit: int) -> dict:
-    data = _soundcloud_get(
-        "/search/tracks",
-        {
-            "q": query,
-            "limit": max(1, min(int(limit or 25), 50)),
-            "linked_partitioning": 1,
-        },
+def _soundcloud_playlist(raw: dict) -> dict | None:
+    if not isinstance(raw, dict) or not raw.get("id"):
+        return None
+    user = raw.get("user") or {}
+    artwork = raw.get("artwork_url") or user.get("avatar_url") or ""
+    if artwork:
+        artwork = artwork.replace("-large.", "-t500x500.")
+    return _base_item(
+        provider="soundcloud",
+        provider_label="SoundCloud",
+        kind="playlist",
+        item_id=str(raw["id"]),
+        title=raw.get("title") or "",
+        artist=user.get("username") or "",
+        cover=artwork,
+        url=raw.get("permalink_url") or "",
+        release=(raw.get("created_at") or "")[:10],
+        expandable=True,
+        total=int(raw.get("track_count") or 0),
     )
-    rows = data.get("collection") or []
-    items = [item for item in (_soundcloud_track(row) for row in rows) if item]
+
+
+def _soundcloud_pages(endpoint: str, query: str, cap: int) -> list[dict]:
+    """صفحه‌های SoundCloud را تا سقف یا پایان نتایج دنبال می‌کند."""
+    rows: list[dict] = []
+    first = _soundcloud_get(
+        endpoint,
+        {"q": query, "limit": 200, "linked_partitioning": 1},
+    )
+    collection = first.get("collection") or []
+    rows.extend(collection)
+    next_href = first.get("next_href") or ""
+    pages = 1
+    while next_href and len(rows) < cap and pages < 20:
+        params = None if "client_id=" in next_href else {"client_id": _soundcloud_client_id()}
+        data = _get_json(next_href, params, timeout=20, retries=2)
+        collection = data.get("collection") or []
+        if not collection:
+            break
+        rows.extend(collection)
+        next_href = data.get("next_href") or ""
+        pages += 1
+    return rows
+
+
+def _soundcloud_search_all(query: str, limit: int, mode: str) -> dict:
+    cap = _search_limit(limit)
+    albums: list[dict] = []
+    tracks: list[dict] = []
+    warning = ""
+    if mode in ("all", "track"):
+        try:
+            rows = _soundcloud_pages("/search/tracks", query, cap)
+            tracks = [item for item in (_soundcloud_track(row) for row in rows) if item]
+        except MusicError as exc:
+            warning = f"جستجوی SoundCloud ناموفق بود: {exc}"
+    if mode in ("all", "album"):
+        try:
+            rows = _soundcloud_pages("/search/playlists", query, cap)
+            albums = [item for item in (_soundcloud_playlist(row) for row in rows) if item]
+        except MusicError as exc:
+            warning = (warning + " " if warning else "") + f"آلبوم‌های SoundCloud در دسترس نبودند: {exc}"
+    albums = _dedupe_items(albums, kind="playlist")[:cap if mode in ("all", "album") else 0]
+    tracks = _dedupe_items(tracks, kind="track")[:cap if mode in ("all", "track") else 0]
+    return _search_bundle(f"جستجوی SoundCloud: {query}", albums, tracks, warning, query)
+
+
+def _soundcloud_expand(item_id: str) -> dict:
+    data = _soundcloud_get(f"/playlists/{item_id}", {})
+    rows = data.get("tracks") or []
+    items = [item for item in (_soundcloud_track(row) for row in rows if isinstance(row, dict)) if item]
+    if not items:
+        raise MusicError("آهنگی برای این پلی‌لیست SoundCloud پیدا نشد.")
     return {"ok": True, "items": items, "warning": ""}
 
 
@@ -816,23 +1098,23 @@ def _ytmusic_thumbnail(renderer: dict) -> str:
 
 
 def _ytmusic_video_id(renderer: dict) -> str:
-    for container in (
-        renderer.get("playlistItemData") or {},
-        (renderer.get("overlay") or {}).get("musicItemThumbnailOverlayRenderer") or {},
-        (renderer.get("navigationEndpoint") or {}),
-    ):
-        if not isinstance(container, dict):
-            continue
-        if container.get("videoId"):
-            return str(container["videoId"])
-        watch = container.get("watchEndpoint") or {}
-        if isinstance(watch, dict) and watch.get("videoId"):
-            return str(watch["videoId"])
-        content = container.get("content") or {}
-        if isinstance(content, dict):
-            video = content.get("videoRenderer") or {}
-            if isinstance(video, dict) and video.get("videoId"):
-                return str(video["videoId"])
+    playlist_item = renderer.get("playlistItemData") or {}
+    if isinstance(playlist_item, dict) and playlist_item.get("videoId"):
+        return str(playlist_item["videoId"])
+    # ساختار پاسخ‌های YouTube Music چند لایه است؛ watchEndpoint.videoId را
+    # در overlay و navigationEndpoint به‌صورت بازگشتی پیدا می‌کنیم.
+    stack = [renderer.get("overlay") or {}, renderer.get("navigationEndpoint") or {}]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("videoId"):
+                return str(node["videoId"])
+            watch = node.get("watchEndpoint") or {}
+            if isinstance(watch, dict) and watch.get("videoId"):
+                return str(watch["videoId"])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
     return ""
 
 
@@ -888,6 +1170,59 @@ def _ytmusic_item(renderer: dict) -> dict | None:
     return item
 
 
+def _ytmusic_browse_id(renderer: dict) -> str:
+    # شناسهٔ اصلی در navigationEndpoint است؛ جستجوی بازگشتی می‌تواند به
+    # browseEndpoint هنرمند/کاور برسد و شناسهٔ اشتباه بدهد.
+    direct = renderer.get("navigationEndpoint") or {}
+    browse = direct.get("browseEndpoint") or {}
+    if isinstance(browse, dict) and browse.get("browseId"):
+        return str(browse["browseId"])
+    stack = [renderer]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node is renderer or node is direct:
+                stack.extend(node.values())
+                continue
+            browse = node.get("browseEndpoint")
+            if isinstance(browse, dict) and browse.get("browseId"):
+                return str(browse["browseId"])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return ""
+
+
+def _ytmusic_album_item(renderer: dict) -> dict | None:
+    browse_id = _ytmusic_browse_id(renderer)
+    if not browse_id:
+        return None
+    title = _ytmusic_flex_text(renderer, 0)
+    sub = _ytmusic_flex_text(renderer, 1)
+    parts = [part.strip() for part in re.split(r"\s*[•·]\s*", sub) if part.strip()]
+    artist = ""
+    release = ""
+    for part in parts:
+        if not artist and part.lower() not in ("album", "single", "ep", "playlist"):
+            artist = part
+        elif artist and not release and re.search(r"\b(19|20)\d{2}\b", part):
+            release = part
+    if not title:
+        return None
+    return _base_item(
+        provider="youtube",
+        provider_label="YouTube Music",
+        kind="album",
+        item_id=browse_id,
+        title=title,
+        artist=artist,
+        release=release,
+        cover=_ytmusic_thumbnail(renderer),
+        url=f"https://music.youtube.com/browse/{browse_id}",
+        expandable=True,
+    )
+
+
 def parse_duration_text(value: str) -> int:
     total = 0
     try:
@@ -898,19 +1233,18 @@ def parse_duration_text(value: str) -> int:
     return total
 
 
-def _ytmusic_search(query: str, limit: int) -> dict:
-    payload = {
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": YTMUSIC_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US",
-            }
-        },
-        "query": query,
-        "params": YTMUSIC_SONGS_PARAMS,
+def _ytmusic_context() -> dict:
+    return {
+        "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": YTMUSIC_CLIENT_VERSION,
+            "hl": "en",
+            "gl": "US",
+        }
     }
+
+
+def _ytmusic_post(endpoint: str, payload: dict) -> dict:
     try:
         headers = dict(_BROWSER_HEADERS)
         headers.update(
@@ -921,7 +1255,7 @@ def _ytmusic_search(query: str, limit: int) -> dict:
             }
         )
         response = _SESSION.post(
-            YTMUSIC_API,
+            endpoint,
             params={"key": YTMUSIC_KEY},
             json=payload,
             timeout=25,
@@ -932,19 +1266,101 @@ def _ytmusic_search(query: str, limit: int) -> dict:
     if response.status_code != 200:
         raise MusicError(_http_error(response))
     try:
-        data = response.json()
+        return response.json()
     except ValueError as exc:
         raise MusicError("پاسخ YouTube Music قابل خواندن نبود.") from exc
+
+
+def _ytmusic_continuation(data: dict) -> str:
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            command = node.get("continuationCommand")
+            if isinstance(command, dict) and command.get("token"):
+                return str(command["token"])
+            next_data = node.get("nextContinuationData")
+            if isinstance(next_data, dict) and next_data.get("continuation"):
+                return str(next_data["continuation"])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return ""
+
+
+def _ytmusic_collect(params: str, query: str, limit: int, *, albums: bool) -> list[dict]:
+    cap = _search_limit(limit)
+    payload = {
+        "context": _ytmusic_context(),
+        "query": query,
+        "params": params,
+    }
     items: list[dict] = []
     seen: set[str] = set()
-    for renderer in _ytmusic_renderers(data):
-        item = _ytmusic_item(renderer)
-        if not item or item["id"] in seen:
-            continue
-        seen.add(item["id"])
-        items.append(item)
-        if len(items) >= max(1, min(int(limit or 25), 50)):
+    for page in range(YTMUSIC_MAX_PAGES):
+        data = _ytmusic_post(YTMUSIC_API, payload)
+        for renderer in _ytmusic_renderers(data):
+            item = _ytmusic_album_item(renderer) if albums else _ytmusic_item(renderer)
+            if not item or item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            items.append(item)
+            if len(items) >= cap:
+                break
+        if len(items) >= cap:
             break
+        token = _ytmusic_continuation(data)
+        if not token:
+            break
+        payload = {"context": _ytmusic_context(), "continuation": token}
+    return items
+
+
+def _ytmusic_search_all(query: str, limit: int, mode: str) -> dict:
+    albums: list[dict] = []
+    tracks: list[dict] = []
+    warning = ""
+    if mode in ("all", "album"):
+        try:
+            albums = _ytmusic_collect(YTMUSIC_ALBUMS_PARAMS, query, limit, albums=True)
+        except MusicError as exc:
+            warning = f"آلبوم‌های YouTube Music در دسترس نبودند: {exc}"
+    if mode in ("all", "track"):
+        try:
+            tracks = _ytmusic_collect(YTMUSIC_SONGS_PARAMS, query, limit, albums=False)
+        except MusicError as exc:
+            warning = (warning + " " if warning else "") + f"آهنگ‌های YouTube Music در دسترس نبودند: {exc}"
+    cap = _search_limit(limit)
+    albums = _dedupe_items(albums, kind="album")[:cap if mode in ("all", "album") else 0]
+    tracks = _dedupe_items(tracks, kind="track")[:cap if mode in ("all", "track") else 0]
+    return _search_bundle(f"جستجوی YouTube Music: {query}", albums, tracks, warning, query)
+
+
+def _ytmusic_expand(item_id: str) -> dict:
+    data = _ytmusic_post(
+        YTMUSIC_BROWSE,
+        {"context": _ytmusic_context(), "browseId": item_id},
+    )
+    items: list[dict] = []
+    seen: set[str] = set()
+    pages = 0
+    while pages < YTMUSIC_MAX_PAGES:
+        for renderer in _ytmusic_renderers(data):
+            item = _ytmusic_item(renderer)
+            if not item or item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            items.append(item)
+        token = _ytmusic_continuation(data)
+        if not token or len(items) >= SEARCH_MAX:
+            break
+        data = _ytmusic_post(
+            YTMUSIC_BROWSE,
+            {"context": _ytmusic_context(), "continuation": token},
+        )
+        pages += 1
+    if not items:
+        raise MusicError("آهنگی برای این آلبوم YouTube Music پیدا نشد.")
     return {"ok": True, "items": items, "warning": ""}
 
 
@@ -986,9 +1402,18 @@ def list_feed(name: str, country: str = "us", limit: int = 25, config: dict | No
 
 
 def search(provider: str, query: str, country: str = "us", limit: int = 25,
-           config: dict | None = None) -> dict:
+           config: dict | None = None, mode: str = "all") -> dict:
+    """جستجوی آهنگ و آلبوم.
+
+    ``mode`` یکی از ``all``، ``track`` یا ``album`` است. مقدار ``limit`` صفر
+    یا منفی یعنی همهٔ نتایج موجود (تا سقف ایمنی)؛ برای سازگاری با فراخوانی‌های
+    قدیمی، مقدار پیش‌فرض ۲۵ باقی مانده است.
+    """
     config = config or {}
     query = _clean(query)
+    mode = str(mode or "all").strip().lower()
+    if mode not in ("all", "track", "album"):
+        mode = "all"
     if len(query) < 2:
         return {"ok": False, "error": "عبارت جستجو کوتاه است.", "items": []}
     try:
@@ -999,20 +1424,15 @@ def search(provider: str, query: str, country: str = "us", limit: int = 25,
                     "error": "برای Spotify ابتدا Client ID و Client Secret را در تنظیمات وارد کنید.",
                     "items": [],
                 }
-            result = _spotify_search(query, country, limit, config)
-            result["title"] = f"جستجوی Spotify: {query}"
+            result = _spotify_search_all(query, country, limit, config, mode)
         elif provider == "deezer":
-            result = _deezer_search(query, limit)
-            result["title"] = f"جستجوی Deezer: {query}"
+            result = _deezer_search_all(query, limit, mode)
         elif provider == "soundcloud":
-            result = _soundcloud_search(query, limit)
-            result["title"] = f"جستجوی SoundCloud: {query}"
+            result = _soundcloud_search_all(query, limit, mode)
         elif provider in ("youtube", "ytmusic", "youtube_music"):
-            result = _ytmusic_search(query, limit)
-            result["title"] = f"جستجوی YouTube Music: {query}"
+            result = _ytmusic_search_all(query, limit, mode)
         else:
-            result = _apple_search(query, country, limit)
-            result["title"] = f"جستجوی Apple Music: {query}"
+            result = _apple_search_all(query, country, limit, mode)
     except MusicError as exc:
         return {"ok": False, "error": str(exc), "items": []}
     return result
@@ -1037,12 +1457,16 @@ def expand(provider: str, kind: str, item_id: str, country: str = "us",
         elif provider == "deezer":
             result = _deezer_expand(kind, item_id)
             result["title"] = "آهنگ‌های آلبوم"
-        elif provider in ("youtube", "ytmusic", "youtube_music", "soundcloud"):
-            return {
-                "ok": False,
-                "error": "برای این سرویس، آهنگ را جداگانه جستجو و انتخاب کنید.",
-                "items": [],
-            }
+        elif provider == "soundcloud":
+            if kind != "playlist":
+                raise MusicError("فقط پلی‌لیست‌های SoundCloud قابل بازکردن هستند.")
+            result = _soundcloud_expand(item_id)
+            result["title"] = "آهنگ‌های پلی‌لیست"
+        elif provider in ("youtube", "ytmusic", "youtube_music"):
+            if kind != "album":
+                raise MusicError("فقط آلبوم‌های YouTube Music قابل بازکردن هستند.")
+            result = _ytmusic_expand(item_id)
+            result["title"] = "آهنگ‌های آلبوم"
         else:
             result = _apple_expand(kind, item_id, country)
             result["title"] = "آهنگ‌های آلبوم"

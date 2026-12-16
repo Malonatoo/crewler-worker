@@ -38,7 +38,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
 API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
 PROXY = os.environ.get("CREWLER_PROXY", "").strip()
@@ -505,13 +505,16 @@ def music_search(
     provider: str = "",
     q: str = "",
     country: str = "us",
-    limit: int = 25,
+    limit: int = 0,
+    mode: str = "all",
     x_api_key: str = Header(default="", alias="X-API-Key"),
 ):
     _auth(x_api_key)
     if not MUSIC:
         raise HTTPException(status_code=503, detail="کتابخانهٔ موسیقی روی سرور نصب نیست.")
-    return MUSIC.search(provider, q, country or "us", max(1, min(int(limit or 25), 50)))
+    # صفر یعنی همهٔ نتایج موجود؛ سقف در خود کتابخانهٔ موسیقی اعمال می‌شود.
+    normalized = 0 if int(limit or 0) <= 0 else min(int(limit), 1000)
+    return MUSIC.search(provider, q, country or "us", normalized, None, mode or "all")
 
 
 @app.get("/music/expand")
