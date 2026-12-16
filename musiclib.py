@@ -16,21 +16,22 @@ import tempfile
 import threading
 import time
 from io import BytesIO
+from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
 from PIL import Image
 
 
-def data_dir() -> str:
-    path = os.environ.get("CREWLER_DATA_DIR") or os.path.join(tempfile.gettempdir(), "crewler")
-    os.makedirs(path, exist_ok=True)
+def data_dir() -> Path:
+    path = Path(os.environ.get("CREWLER_DATA_DIR") or os.path.join(tempfile.gettempdir(), "crewler"))
+    path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def states_dir() -> str:
-    path = os.path.join(data_dir(), "states")
-    os.makedirs(path, exist_ok=True)
+def states_dir() -> Path:
+    path = data_dir() / "states"
+    path.mkdir(parents=True, exist_ok=True)
     return path
 
 USER_AGENT = "CrewlerBot/2.1"
