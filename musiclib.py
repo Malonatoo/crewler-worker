@@ -1134,6 +1134,19 @@ def _ytmusic_renderers(data: dict) -> list[dict]:
     return found
 
 
+def _ytmusic_fixed_text(renderer: dict) -> str:
+    columns = renderer.get("fixedColumns") or []
+    for column in columns:
+        if not isinstance(column, dict):
+            continue
+        node = column.get("musicResponsiveListItemFixedColumnRenderer") or {}
+        text = node.get("text") or {}
+        value = _ytmusic_runs_text(text)
+        if value:
+            return value
+    return ""
+
+
 def _ytmusic_item(renderer: dict) -> dict | None:
     video_id = _ytmusic_video_id(renderer)
     if not video_id:
@@ -1151,6 +1164,11 @@ def _ytmusic_item(renderer: dict) -> dict | None:
             artist = part
         elif artist and not album and part.lower() not in ("song", "video", "single"):
             album = part
+    if not duration:
+        # در صفحهٔ آلبوم، مدت آهنگ در ستون ثابت آخر می‌آید نه در ستون دوم.
+        fixed = _ytmusic_fixed_text(renderer)
+        if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", fixed):
+            duration = parse_duration_text(fixed)
     if not title:
         return None
     item = _base_item(
