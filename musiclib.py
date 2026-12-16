@@ -755,21 +755,23 @@ def _soundcloud_search(query: str, limit: int) -> dict:
 def _soundcloud_feed(name: str, limit: int) -> dict:
     if name != "soundcloud_top_tracks":
         raise MusicError("این چارت SoundCloud پشتیبانی نمی‌شود.")
+    size = max(1, min(int(limit or 25), 50))
     data = _soundcloud_get(
         "/charts",
-        {
-            "kind": "top",
-            "genre": "soundcloud:genres:all-music",
-            "limit": max(1, min(int(limit or 25), 50)),
-        },
+        {"kind": "top", "genre": "soundcloud:genres:all-music", "limit": size},
     )
     rows = data.get("collection") or []
+    if not rows:
+        data = _soundcloud_get("/charts", {"kind": "top", "limit": size})
+        rows = data.get("collection") or []
     items = []
     for row in rows:
         track = row.get("track") if isinstance(row, dict) else None
-        item = _soundcloud_track(track or {})
+        item = _soundcloud_track(track if isinstance(track, dict) else (row or {}))
         if item:
             items.append(item)
+        if len(items) >= size:
+            break
     return {"ok": True, "items": items, "warning": ""}
 
 
