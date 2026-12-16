@@ -38,7 +38,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
 API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
 PROXY = os.environ.get("CREWLER_PROXY", "").strip()
@@ -205,6 +205,25 @@ def _load_worker():
 
 WORKER = _load_worker()
 PROCESSOR = WORKER.process_item if WORKER else None
+
+
+def _load_music():
+    path = Path(__file__).with_name("musiclib.py")
+    if not path.exists():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("crewler_music_lib", path)
+        if not spec or not spec.loader:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:  # noqa: BLE001
+        LOG.exception("بارگذاری کتابخانهٔ موسیقی ناموفق بود")
+        return None
+
+
+MUSIC = _load_music()
 
 
 def _cookies_file() -> str:
@@ -452,10 +471,79 @@ def health():
         "client_tokens": ALLOW_CLIENT_TOKENS,
         "api_key_configured": bool(API_KEY),
         "cookies": bool(COOKIES_PATH),
+        "music": bool(MUSIC),
         "queue": JOB_QUEUE.qsize(),
         "running": running,
         "jobs": total_jobs,
     }
+
+
+@app.get("/music/status")
+def music_status(x_api_key: str = Header(default="", alias="X-API-Key")):
+    """وضعیت سرویس‌های موسیقی روی سرور (برای پروکسی متادیتا)."""
+    _auth(x_api_key)
+    if not MUSIC:
+        raise HTTPException(status_code=503, detail="کتابخانهٔ موسیقی روی سرور نصب نیست.")
+    return MUSIC.status({})
+
+
+@app.get("/music/feed")
+def music_feed(
+    name: str = "",
+    country: str = "us",
+    limit: int = 25,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    _auth(x_api_key)
+    if not MUSIC:
+        raise HTTPException(status_code=503, detail="کتابخانهٔ موسیقی روی سرور نصب نیست.")
+    return MUSIC.list_feed(name, country or "us", max(1, min(int(limit or 25), 50)))
+
+
+@app.get("/music/search")
+def music_search(
+    provider: str = "",
+    q: str = "",
+    country: str = "us",
+    limit: int = 25,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    _auth(x_api_key)
+    if not MUSIC:
+        raise HTTPException(status_code=503, detail="کتابخانهٔ موسیقی روی سرور نصب نیست.")
+    return MUSIC.search(provider, q, country or "us", max(1, min(int(limit or 25), 50)))
+
+
+@app.get("/music/expand")
+def music_expand(
+    provider: str = "",
+    kind: str = "",
+    id: str = "",
+    country: str = "us",
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    _auth(x_api_key)
+    if not MUSIC:
+        raise HTTPException(status_code=503, detail="کتابخانهٔ موسیقی روی سرور نصب نیست.")
+    return MUSIC.expand(provider, kind, id, country or "us")
+
+
+@app.get("/music/cover")
+def music_cover(
+    url: str = "",
+    size: int = 320,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    _auth(x_api_key)
+    if not MUSIC:
+        raise HTTPException(status_code=503, detail="کتابخانهٔ موسیقی روی سرور نصب نیست.")
+    try:
+        data_url = MUSIC.cover_data_url(url, max(64, min(int(size or 320), 640)))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)[:200]) from exc
+    if not data_url:
+        raise HTTPException(status_code=404, detail="کاور در دسترس نیست.")
+    return {"ok": True, "data_url": data_url}
 
 
 @app.get("/bots")
