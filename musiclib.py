@@ -756,14 +756,22 @@ def _soundcloud_feed(name: str, limit: int) -> dict:
     if name != "soundcloud_top_tracks":
         raise MusicError("این چارت SoundCloud پشتیبانی نمی‌شود.")
     size = max(1, min(int(limit or 25), 50))
-    data = _soundcloud_get(
-        "/charts",
+    variants = (
+        {"kind": "trending", "genre": "soundcloud:genres:all-music", "limit": size},
+        {"kind": "trending", "limit": size},
         {"kind": "top", "genre": "soundcloud:genres:all-music", "limit": size},
+        {"kind": "top", "limit": size},
+        {"kind": "new", "genre": "soundcloud:genres:all-music", "limit": size},
     )
-    rows = data.get("collection") or []
-    if not rows:
-        data = _soundcloud_get("/charts", {"kind": "top", "limit": size})
+    rows: list = []
+    for params in variants:
+        try:
+            data = _soundcloud_get("/charts", params)
+        except MusicError:
+            continue
         rows = data.get("collection") or []
+        if rows:
+            break
     items = []
     for row in rows:
         track = row.get("track") if isinstance(row, dict) else None
@@ -772,7 +780,8 @@ def _soundcloud_feed(name: str, limit: int) -> dict:
             items.append(item)
         if len(items) >= size:
             break
-    return {"ok": True, "items": items, "warning": ""}
+    warning = "" if items else "چارت SoundCloud از این سرور در دسترس نیست؛ از جستجوی SoundCloud استفاده کنید."
+    return {"ok": True, "items": items, "warning": warning}
 
 
 # ------------------------------------------------------------- YouTube Music
