@@ -38,11 +38,13 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
 API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
 PROXY = os.environ.get("CREWLER_PROXY", "").strip()
 BOT_API = "https://api.telegram.org/bot{token}/{method}"
+INSTANCE = uuid.uuid4().hex[:8]
+STARTED_AT = time.time()
 ALLOW_CLIENT_TOKENS = os.environ.get(
     "CREWLER_ALLOW_CLIENT_TOKENS", ""
 ).strip().lower() in ("1", "true", "yes", "on")
@@ -281,12 +283,15 @@ class SelectionRequest(BaseModel):
     destination: dict | None = None
     bot_id: str = ""
     bot_token: str = ""
+    job_key: str = ""
     limit: int = Field(default=0, ge=0, le=MAX_ITEMS)
     dry_run: bool = False
 
 
 app = FastAPI(title="Crewler Worker", version=VERSION)
 JOBS: dict[str, dict] = {}
+# کلید idempotency هر تکه از سمت برنامه؛ ارسال دوبارهٔ همان تکه کار تکراری نمی‌سازد.
+RECENT_KEYS: dict[str, str] = {}
 LOCK = threading.RLock()
 JOB_QUEUE: queue.Queue[str] = queue.Queue()
 
@@ -323,12 +328,33 @@ def _prepare(req: SelectionRequest) -> tuple[list[dict], dict, bool]:
     return items, destination, bool(req.dry_run)
 
 
+def _compact_result(result: dict) -> dict:
+    """فقط فیلدهایی که برنامه برای پیشرفت/ثبت تکراری لازم دارد."""
+    if not isinstance(result, dict):
+        result = {}
+    match = result.get("match") if isinstance(result.get("match"), dict) else {}
+    compact = {
+        "key": str(result.get("key") or ""),
+        "status": str(result.get("status") or ""),
+        "title": str(result.get("title") or ""),
+        "artist": str(result.get("artist") or ""),
+        "duration": int(result.get("duration") or 0),
+        "error": str(result.get("error") or "")[:300],
+        "match": {"video_id": str(match.get("video_id") or "")} if match else {},
+    }
+    if result.get("message_id"):
+        compact["message_id"] = result["message_id"]
+    return compact
+
+
 def _public(job: dict) -> dict:
-    return {
+    public = {
         key: value
         for key, value in job.items()
-        if not key.startswith("_") and key != "items"
+        if not key.startswith("_") and key not in ("items", "results")
     }
+    public["results"] = [_compact_result(row) for row in job.get("results") or []]
+    return public
 
 
 def _summary(results: list[dict]) -> dict:
@@ -464,6 +490,8 @@ def health():
         "ok": True,
         "service": "crewler-worker",
         "version": VERSION,
+        "instance": INSTANCE,
+        "uptime": round(time.time() - STARTED_AT, 1),
         "ready": bool(API_KEY and (BOTS or ALLOW_CLIENT_TOKENS) and PROCESSOR is not None),
         "bot_configured": bool(BOTS),
         "bots": len(BOTS),
@@ -631,6 +659,26 @@ def create_job(
     _auth(x_api_key)
     if PROCESSOR is None:
         raise HTTPException(status_code=503, detail="worker.py روی سرور پیدا نشد.")
+    job_key = str(req.job_key or "").strip()[:120]
+    if job_key:
+        with LOCK:
+            existing = None
+            existing_id = RECENT_KEYS.get(job_key)
+            if existing_id:
+                existing = JOBS.get(existing_id)
+            if existing is None:
+                existing = next(
+                    (job for job in JOBS.values() if job.get("job_key") == job_key),
+                    None,
+                )
+        if existing:
+            return {
+                "ok": True,
+                "job_id": existing["id"],
+                "state": existing["state"],
+                "total": existing["total"],
+                "resumed": True,
+            }
     items, destination, dry_run = _prepare(req)
     requested_bot = str(req.bot_id or destination.get("bot_id") or "").strip()
     client_token = _check_client_token(req.bot_token)
@@ -672,6 +720,7 @@ def create_job(
         "bot_id": bot["id"],
         "bot_label": bot["label"],
         "bot_source": "app" if client_token else "server",
+        "job_key": job_key,
         "dry_run": dry_run,
         "current": None,
         "results": [],
@@ -683,12 +732,19 @@ def create_job(
     }
     with LOCK:
         JOBS[job_id] = job
+        if job_key:
+            RECENT_KEYS[job_key] = job_id
+            while len(RECENT_KEYS) > 300:
+                RECENT_KEYS.pop(next(iter(RECENT_KEYS)))
         finished = [
             key for key, value in JOBS.items()
             if value.get("state") not in ("queued", "running")
         ]
         for key in sorted(finished, key=lambda item: JOBS[item]["created"])[:-30]:
             JOBS.pop(key, None)
+            for recent_key, recent_id in list(RECENT_KEYS.items()):
+                if recent_id == key:
+                    RECENT_KEYS.pop(recent_key, None)
     JOB_QUEUE.put(job_id)
     LOG.info("job %s queued: %s items", job_id, len(items))
     return {"ok": True, "job_id": job_id, "state": "queued", "total": len(items)}
@@ -709,6 +765,8 @@ def list_jobs(x_api_key: str = Header(default="", alias="X-API-Key")):
                     "total": job["total"],
                     "done": job["done"],
                     "summary": job["summary"],
+                    "destination": job.get("destination") or {},
+                    "job_key": job.get("job_key") or "",
                 }
                 for job in rows[:30]
             ],

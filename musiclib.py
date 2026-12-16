@@ -23,6 +23,7 @@ import requests
 from PIL import Image
 
 
+
 def data_dir() -> Path:
     path = Path(os.environ.get("CREWLER_DATA_DIR") or os.path.join(tempfile.gettempdir(), "crewler"))
     path.mkdir(parents=True, exist_ok=True)
@@ -1920,6 +1921,57 @@ def sent_stats(chat_id: str) -> dict:
             "signatures": len(entry["sigs"]),
             "scanned": float(entry.get("scanned") or 0),
         }
+
+
+def item_key(item: dict) -> str:
+    """کلید پایدار یک آیتم؛ همان قالب کلید انتخاب و نتایج سرور."""
+    return _item_key(item) if isinstance(item, dict) else ""
+
+
+# ------------------------------------------------------------------ queue
+# صف ارسال تکه‌ای روی دیسک می‌ماند تا با ری‌استارت سرور یا بستن برنامه،
+# بدانیم کدام آهنگ‌ها رفتند و کدام‌ها مانده‌اند.
+QUEUE_FILE = "music_queue.json"
+
+
+def _queue_path():
+    return states_dir() / QUEUE_FILE
+
+
+def load_queue() -> dict | None:
+    path = _queue_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("chunks"), list):
+        return None
+    return data
+
+
+def save_queue(data: dict) -> dict:
+    if not isinstance(data, dict):
+        raise MusicError("ساختار صف ارسال معتبر نیست.")
+    payload = dict(data)
+    payload["version"] = 1
+    payload["updated"] = time.time()
+    path = _queue_path()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return payload
+
+
+def clear_queue() -> None:
+    path = _queue_path()
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise MusicError(f"پاک کردن صف ارسال ناموفق بود: {exc}") from exc
 
 
 def skip_duplicates_enabled(config: dict | None) -> bool:
