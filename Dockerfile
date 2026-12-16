@@ -24,6 +24,7 @@ COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=user app.py ./app.py
+COPY --chown=user musiclib.py ./musiclib.py
 COPY --chown=user worker.py ./worker.py
 
 USER user
