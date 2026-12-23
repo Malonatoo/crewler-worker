@@ -468,7 +468,8 @@ def download_audio(candidate: dict, workdir: Path, proxy: str = "", cookies: str
                     raise YtBlockedError(
                         "bot_check",
                         "یوتیوب نشست را نپذیرفت (Sign in to confirm you're not a bot)؛ کوکی یوتیوب نامعتبر یا منقضی است. "
-                        "روی کامپیوتر یک بار tools\\refresh-youtube-cookies.cmd --login و سپس --push را اجرا کنید.",
+                        "در برنامه از «سرور و ربات‌ها → کوکی یوتیوب سرور» فایل کوکی تازه را آپلود کنید "
+                        "یا روی کامپیوتر یک بار tools\\refresh-youtube-cookies.cmd --login را اجرا کنید؛ سپس «ادامهٔ صف» را بزنید.",
                         text[:240],
                     ) from exc
         if index < len(attempts) and retry_delay:

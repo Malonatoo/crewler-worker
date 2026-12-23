@@ -39,7 +39,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 
 def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -263,6 +263,56 @@ def _cookies_file() -> str:
 COOKIES_PATH = _cookies_file()
 
 
+def _parse_youtube_cookies(raw: str) -> list[dict]:
+    """اعتبارسنجی سبک فایل Netscape برای کوکی یوتیوب."""
+    cookies: list[dict] = []
+    for line in str(raw or "").splitlines():
+        line = line.rstrip("\r")
+        if not line.strip():
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, name, value = parts[0], parts[5], parts[6]
+        if not domain.lower().lstrip(".").endswith("youtube.com"):
+            continue
+        if not name:
+            continue
+        cookies.append({"domain": domain, "name": name, "value": value})
+    return cookies
+
+
+def _store_cookies(raw: str) -> int:
+    """نوشتن اتمیک کوکی روی دیسک و فعال کردن آن برای کارهای بعدی."""
+    global COOKIES_PATH
+    cookies = _parse_youtube_cookies(raw)
+    names = {cookie["name"] for cookie in cookies}
+    if not cookies or not (names & {"SID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"}):
+        raise HTTPException(status_code=400, detail="فایل کوکی، نشست ورود یوتیوب معتبر نداشت.")
+    path = Path(tempfile.gettempdir()) / "crewler_cookies.txt"
+    tmp = path.with_name(f"crewler_cookies_{INSTANCE}.tmp")
+    try:
+        text = raw if raw.endswith(("\n", "\r")) else raw + "\n"
+        tmp.write_text(text, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        LOG.warning("نوشتن فایل کوکی آپلودشده ناموفق بود: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="ذخیرهٔ کوکی روی سرور ناموفق بود.") from exc
+    with LOCK:
+        COOKIES_PATH = str(path)
+    LOG.info("youtube cookies updated via API: %s cookies", len(cookies))
+    return len(cookies)
+
+
 def _auth(x_api_key: str) -> None:
     if not API_KEY:
         raise HTTPException(status_code=503, detail="CREWLER_API_KEY روی سرور تنظیم نشده است.")
@@ -286,6 +336,10 @@ def _redact(value, extra=()) -> str:
         if token and token in text:
             text = text.replace(token, "<bot-token>")
     return text[:800]
+
+
+class CookieUploadRequest(BaseModel):
+    cookies_b64: str = Field(default="", max_length=2_000_000)
 
 
 class SelectionRequest(BaseModel):
@@ -536,6 +590,32 @@ def health():
         "queue": JOB_QUEUE.qsize(),
         "running": running,
         "jobs": total_jobs,
+    }
+
+
+@app.post("/cookies")
+def upload_cookies(
+    payload: CookieUploadRequest,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    """دریافت کوکی یوتیوب جدید از برنامه (فقط با کلید API سرور)."""
+    _auth(x_api_key)
+    encoded = str(payload.cookies_b64 or "").strip()
+    if not encoded:
+        raise HTTPException(status_code=400, detail="کوکی ارسال نشد.")
+    try:
+        raw = base64.b64decode(encoded.encode("ascii"), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="کوکی Base64 معتبر نبود.") from None
+    if len(raw) > 1_500_000:
+        raise HTTPException(status_code=400, detail="حجم فایل کوکی بیش از حد مجاز است.")
+    count = _store_cookies(raw)
+    return {
+        "ok": True,
+        "cookies": count,
+        "logged_in": True,
+        "version": VERSION,
+        "instance": INSTANCE,
     }
 
 
