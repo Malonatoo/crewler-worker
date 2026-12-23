@@ -39,7 +39,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 
 
 def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -729,6 +729,7 @@ def diag_youtube(
     x_api_key: str = Header(default="", alias="X-API-Key"),
     video_id: str = "dQw4w9WgXcQ",
     clients: str = "",
+    download: int = 0,
 ):
     """آزمایش دانلود از یوتیوب با هر کلاینت yt-dlp برای تشخیص بلاک‌شدن IP سرور.
 
@@ -767,14 +768,34 @@ def diag_youtube(
         started = time.time()
         row: dict = {"client": client, "ok": False, "seconds": 0.0}
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=False)
-            formats = info.get("formats") if isinstance(info, dict) else None
-            row.update(
-                ok=bool(formats),
-                formats=len(formats or []),
-                title=str((info or {}).get("title") or "")[:80],
-            )
+            if download:
+                with tempfile.TemporaryDirectory(prefix="crewler_diag_") as tmp:
+                    options.update(
+                        format="bestaudio/best",
+                        outtmpl=str(Path(tmp) / "%(id)s.%(ext)s"),
+                        download=True,
+                        noplaylist=True,
+                        prefer_ffmpeg=True,
+                    )
+                    with yt_dlp.YoutubeDL(options) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    files = [p for p in Path(tmp).iterdir() if p.is_file()]
+                    size = sum(p.stat().st_size for p in files)
+                    row.update(
+                        ok=bool(files) and size > 0,
+                        files=len(files),
+                        bytes=size,
+                        title=str((info or {}).get("title") or "")[:80],
+                    )
+            else:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                formats = info.get("formats") if isinstance(info, dict) else None
+                row.update(
+                    ok=bool(formats),
+                    formats=len(formats or []),
+                    title=str((info or {}).get("title") or "")[:80],
+                )
         except Exception as exc:  # noqa: BLE001
             text = str(exc)
             row.update(

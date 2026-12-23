@@ -629,7 +629,9 @@ def _canvas_timestamp(seconds: int) -> str:
 
 
 def _canvas_score_candidate(item: dict, candidate: dict) -> float:
-    score = score_candidate(item, candidate)
+    normalized = dict(item)
+    normalized["duration"] = parse_duration(item.get("duration"))
+    score = score_candidate(normalized, candidate)
     title_blob = clean(candidate.get("title", ""))
     target_blob = clean(f"{item.get('title', '')} {item.get('artist', '')}")
     if title_blob and CANVAS_BAD_WORDS_RE.search(title_blob) and not CANVAS_BAD_WORDS_RE.search(target_blob):
