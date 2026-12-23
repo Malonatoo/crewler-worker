@@ -15,6 +15,10 @@
     CREWLER_PROXY       پروکسی yt-dlp مثلاً http://127.0.0.1:8080 (اختیاری)
     CREWLER_MAX_ITEMS   حداکثر تعداد آهنگ در هر کار (پیش‌فرض ۳۰۰)
     CREWLER_ITEM_DELAY  مکث بین آهنگ‌ها برای کاهش خطر محدودیت یوتیوب/تلگرام (ثانیه، پیش‌فرض ۲)
+    STREAMFLIX_BASE_URL آدرس StreamFlix برای Canvas (مثلاً https://app.zalzalac.com)
+    STREAMFLIX_CANVAS_API_KEY کلید API ادمین/Canvas در StreamFlix
+    CREWLER_CANVAS_SECONDS طول کلیپ Canvas (پیش‌فرض ۶ ثانیه)
+    CREWLER_CANVAS_SIZE اندازهٔ مربعی خروجی Canvas (پیش‌فرض ۶۴۰)
     PORT                پورت سرویس (پیش‌فرض ۷۸۶۰)
 """
 
@@ -39,7 +43,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 
 def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -770,6 +774,7 @@ def diag_youtube(
         try:
             if download:
                 with tempfile.TemporaryDirectory(prefix="crewler_diag_") as tmp:
+                    options.pop("skip_download", None)
                     options.update(
                         format="bestaudio/best",
                         outtmpl=str(Path(tmp) / "%(id)s.%(ext)s"),
