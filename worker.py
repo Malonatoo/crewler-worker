@@ -610,6 +610,441 @@ def upload_audio(token: str, chat_id: str, path: Path, item: dict, duration: int
     raise RuntimeError("ارسال به تلگرام پس از چند تلاش ناموفق بود.")
 
 
+# ---------------------------------------------------------------- canvas
+CANVAS_BAD_WORDS_RE = re.compile(
+    r"\b(live|lyrics?|karaoke|instrumental|tutorial|reaction|interview|podcast|"
+    r"behind\s+the\s+scenes|making\s+of|slowed|reverb|nightcore|sped\s*up)\b",
+    re.IGNORECASE,
+)
+
+
+def _canvas_env_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    value = _env_float(name, default, minimum)
+    return max(minimum, min(maximum, value))
+
+
+def _canvas_timestamp(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    return "%02d:%02d:%02d" % (seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+
+
+def _canvas_score_candidate(item: dict, candidate: dict) -> float:
+    score = score_candidate(item, candidate)
+    title_blob = clean(candidate.get("title", ""))
+    target_blob = clean(f"{item.get('title', '')} {item.get('artist', '')}")
+    if title_blob and CANVAS_BAD_WORDS_RE.search(title_blob) and not CANVAS_BAD_WORDS_RE.search(target_blob):
+        score -= 0.08
+    if "official" in title_blob.lower() and not CANVAS_BAD_WORDS_RE.search(title_blob):
+        score += 0.02
+    return round(max(0.0, min(1.0, score)), 4)
+
+
+def find_canvas_candidates(item: dict, limit: int = 8) -> list[dict]:
+    """پیدا کردن ویدیوی رسمی/مناسب یوتیوب برای ساخت Canvas یک آهنگ."""
+    query = clean(f"{item.get('artist', '')} {item.get('title', '')} official video") or clean(item.get("title"))
+    candidates: list[dict] = []
+    seen: set[str] = set()
+
+    def add(row: dict, source: str) -> None:
+        if not row or not row.get("video_id") or row["video_id"] in seen:
+            return
+        row = dict(row)
+        row["source"] = source
+        seen.add(row["video_id"])
+        candidates.append(row)
+
+    video_id = clean(item.get("video_id"))
+    source_url = clean(item.get("source_url"))
+    source_type = clean(item.get("source_type")).lower()
+    # اگر خودِ آیتم از یوتیوب آمده، همان ویدیو را هم به‌عنوان یک کاندید بررسی کن.
+    if video_id and ("youtube.com" in source_url or "youtu.be" in source_url or source_type in ("youtube", "ytmusic")):
+        add({
+            "video_id": video_id,
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "title": clean(item.get("title")),
+            "artist": clean(item.get("artist")),
+            "album": "",
+            "duration": parse_duration(item.get("duration")),
+            "thumbnail": clean(item.get("thumb", "")),
+        }, "source")
+
+    yt = _ytmusic()
+    if yt is not None:
+        queries = [f"{item.get('artist', '')} {item.get('title', '')} official video".strip(),
+                   f"{item.get('artist', '')} {item.get('title', '')}".strip()]
+        for text in [q for q in queries if q][:2]:
+            rows = []
+            for kwargs in ({"filter": "videos", "limit": limit}, {"limit": limit}):
+                try:
+                    rows = yt.search(text, **kwargs) or []
+                except Exception:
+                    rows = []
+                if rows:
+                    break
+            for row in rows:
+                candidate = _from_ytmusic(row)
+                if candidate:
+                    add(candidate, "ytmusic_video")
+
+    if yt_dlp is not None and len(candidates) < limit:
+        try:
+            options = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "extract_flat": True,
+                "noplaylist": True,
+                "socket_timeout": 25,
+            }
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            for row in (info or {}).get("entries") or []:
+                candidate = _from_ydl(row)
+                if candidate:
+                    add(candidate, "youtube")
+        except Exception as exc:
+            print(f"    [warn] جستجوی ویدیوی Canvas ناموفق: {exc}")
+
+    for candidate in candidates:
+        candidate["score"] = _canvas_score_candidate(item, candidate)
+    candidates.sort(key=lambda row: row.get("score", 0), reverse=True)
+    return candidates[:limit]
+
+
+def choose_canvas_candidate(item: dict, candidates: list[dict]) -> tuple[str, dict | None, float]:
+    if not candidates:
+        return "no_match", None, 0.0
+    best = candidates[0]
+    best_score = float(best.get("score") or 0)
+    second = float(candidates[1].get("score") or 0) if len(candidates) > 1 else 0.0
+    if best_score < 0.66:
+        return "no_match", best, best_score
+    if best_score < 0.78 and best_score - second < 0.07:
+        return "ambiguous", best, best_score
+    return "match", best, best_score
+
+
+def download_canvas_segment(candidate: dict, workdir: Path, proxy: str = "", cookies: str = "",
+                            duration: float = 6.0) -> tuple[Path, dict]:
+    """دانلود فقط بخش کوتاه کم‌حجم ویدیو برای Canvas (نه کل موزیک‌ویدیو)."""
+    if yt_dlp is None:
+        raise RuntimeError("yt-dlp نصب نیست؛ ابتدا «pip install -U yt-dlp» را اجرا کنید.")
+    video_id = clean(candidate.get("video_id"))
+    urls = [candidate.get("url") or f"https://www.youtube.com/watch?v={video_id}"]
+    if video_id:
+        urls.append(f"https://www.youtube.com/watch?v={video_id}")
+    cand_dur = parse_duration(candidate.get("duration"))
+    if cand_dur >= 20:
+        start = int(max(5, min(60, cand_dur * _canvas_env_float("CREWLER_CANVAS_OFFSET_RATIO", 0.25, 0.0, 0.8))))
+    else:
+        start = 0
+    end = start + int(round(duration)) + 1
+    section = f"*{_canvas_timestamp(start)}-{_canvas_timestamp(end)}"
+
+    attempts = _download_pairs(urls)[: _env_int("CREWLER_YT_MAX_ATTEMPTS", 3, 1)]
+    retry_delay = _env_float("CREWLER_YT_RETRY_DELAY", 1.0)
+    errors: list[str] = []
+    bot_checks = 0
+    for index, (client, url) in enumerate(attempts, start=1):
+        try:
+            options = {
+                "format": (
+                    "bestvideo[height<=480][ext=mp4]/bestvideo[height<=480]/"
+                    "best[height<=480][ext=mp4]/best[height<=480]/best"
+                ),
+                "outtmpl": str(workdir / "%(id)s_canvas.%(ext)s"),
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "retries": _env_int("CREWLER_YT_RETRIES", 2, 0),
+                "fragment_retries": _env_int("CREWLER_YT_FRAGMENT_RETRIES", 2, 0),
+                "extractor_retries": _env_int("CREWLER_YT_EXTRACTOR_RETRIES", 1, 0),
+                "socket_timeout": 30,
+                "download_sections": [section],
+            }
+            if proxy:
+                options["proxy"] = proxy
+            if cookies:
+                options["cookiefile"] = cookies
+            if client and "youtu" in url:
+                options["extractor_args"] = {"youtube": {"player_client": [client]}}
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=True)
+            path = Path(ydl.prepare_filename(info))
+            if not path.exists():
+                matches = [p for p in workdir.glob(f"{info.get('id', video_id)}_canvas.*") if p.is_file()]
+                path = matches[0] if matches else path
+            if path.exists():
+                return path, info
+            errors.append(f"فایل Canvas دانلودشده پیدا نشد ({url})")
+        except Exception as exc:
+            text = str(exc)
+            kind = classify_download_error(text)
+            errors.append(text[:240])
+            if kind == "rate_limited":
+                raise YtBlockedError("rate_limited", "یوتیوب دانلود Canvas را موقتاً محدود کرده است (rate-limit).", text[:240]) from exc
+            if kind == "bot_check":
+                bot_checks += 1
+                if bot_checks >= 2:
+                    raise YtBlockedError("bot_check", "یوتیوب نشست را برای دانلود Canvas نپذیرفت؛ کوکی یوتیوب منقضی است.", text[:240]) from exc
+        if index < len(attempts) and retry_delay:
+            time.sleep(retry_delay)
+    raise RuntimeError("دانلود بخش Canvas ناموفق بود: " + " | ".join(errors[:3]))
+
+
+def make_canvas_clip(source: Path, target: Path, duration: float = 6.0, size: int = 640) -> int:
+    """ساخت کلیپ کوتاه بی‌صدا و بهینه (H.264/MP4 faststart) برای Canvas."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg پیدا نشد؛ برای ساخت Canvas لازم است.")
+    duration = _canvas_env_float("CREWLER_CANVAS_SECONDS", duration, 3.0, 15.0)
+    size = max(240, min(1080, int(size or 640)))
+    if size % 2:
+        size += 1
+    command = [
+        ffmpeg, "-y", "-ss", "0", "-t", f"{duration:.3f}", "-i", str(source),
+        "-an", "-vf",
+        f"scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size},fps=24,format=yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+        "-movflags", "+faststart", str(target),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+    if result.returncode != 0 or not target.exists():
+        raise RuntimeError("ساخت کلیپ Canvas ناموفق بود: " + (result.stderr or "")[-400:])
+    return target.stat().st_size
+
+
+def streamflix_canvas_pending(base: str, key: str, limit: int = 20, offset: int = 0,
+                              include_failed: bool = False) -> dict:
+    base = clean(base).rstrip("/")
+    if not base:
+        raise RuntimeError("آدرس StreamFlix (STREAMFLIX_BASE_URL) تنظیم نشده است.")
+    if not clean(key):
+        raise RuntimeError("کلید Canvas (STREAMFLIX_CANVAS_API_KEY) تنظیم نشده است.")
+    params = {"limit": max(1, min(100, int(limit or 20))), "offset": max(0, int(offset or 0))}
+    if include_failed:
+        params["include_failed"] = "1"
+    response = _SESSION.get(
+        f"{base}/api/admin/canvas/pending",
+        params=params,
+        headers={"X-API-Key": clean(key)},
+        timeout=45,
+    )
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code != 200 or not payload.get("ok"):
+        detail = payload.get("error") if isinstance(payload, dict) else ""
+        raise RuntimeError(f"دریافت فهرست Canvas ناموفق بود ({response.status_code}): {detail or response.text[:200]}")
+    return payload
+
+
+def report_canvas_status(base: str, key: str, item_id, status: str, error: str = "",
+                         candidate: dict | None = None, score: float = 0.0) -> dict:
+    base = clean(base).rstrip("/")
+    if not base or not clean(key) or not item_id:
+        return {}
+    body = {"status": status, "error": clean(error)[:500], "score": score}
+    if isinstance(candidate, dict) and candidate:
+        body.update({
+            "source_url": clean(candidate.get("url"))[:500],
+            "source_video_id": clean(candidate.get("video_id"))[:120],
+            "source_title": clean(candidate.get("title"))[:300],
+            "source_artist": clean(candidate.get("artist"))[:200],
+        })
+    try:
+        response = _SESSION.post(
+            f"{base}/api/admin/canvas/{int(item_id)}/status",
+            json=body,
+            headers={"X-API-Key": clean(key)},
+            timeout=30,
+        )
+        try:
+            return response.json()
+        except ValueError:
+            return {}
+    except Exception:
+        return {}
+
+
+def upload_canvas_file(base: str, key: str, item_id, path: Path, candidate: dict | None,
+                       score: float = 0.0, duration: float = 6.0, size: int = 640,
+                       status: str = "") -> dict:
+    base = clean(base).rstrip("/")
+    if not base:
+        raise RuntimeError("آدرس StreamFlix (STREAMFLIX_BASE_URL) تنظیم نشده است.")
+    if not clean(key):
+        raise RuntimeError("کلید Canvas (STREAMFLIX_CANVAS_API_KEY) تنظیم نشده است.")
+    candidate = candidate if isinstance(candidate, dict) else {}
+    data = {
+        "source_url": clean(candidate.get("url"))[:500],
+        "source_video_id": clean(candidate.get("video_id"))[:120],
+        "source_title": clean(candidate.get("title"))[:300],
+        "source_artist": clean(candidate.get("artist"))[:200],
+        "score": str(score),
+        "duration": f"{duration:.3f}",
+        "width": str(size),
+        "height": str(size),
+    }
+    if status:
+        data["status"] = status
+    with path.open("rb") as fh:
+        files = {"file": (path.name, fh, "video/mp4")}
+        response = _SESSION.post(
+            f"{base}/api/admin/canvas/{int(item_id)}",
+            data=data,
+            files=files,
+            headers={"X-API-Key": clean(key)},
+            timeout=180,
+        )
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code != 200 or not payload.get("ok"):
+        detail = payload.get("error") if isinstance(payload, dict) else ""
+        raise RuntimeError(f"آپلود Canvas ناموفق بود ({response.status_code}): {detail or response.text[:200]}")
+    return payload
+
+
+def process_canvas_item(item: dict, options) -> dict:
+    """پیدا کردن ویدیو، برش Canvas و آپلود مستقیم آن به StreamFlix."""
+    item_id = item.get("id")
+    result = {
+        "key": f"canvas:{item_id}",
+        "item_id": item_id,
+        "title": clean(item.get("title")),
+        "artist": clean(item.get("artist")),
+        "status": "skipped",
+        "score": 0.0,
+        "match": None,
+        "candidates": [],
+        "error": "",
+        "error_kind": "",
+        "canvas_url": "",
+        "size_bytes": 0,
+    }
+    if not item_id or not clean(item.get("title")):
+        result["error"] = "شناسه یا عنوان آهنگ خالی است."
+        return result
+    workdir = Path(tempfile.mkdtemp(prefix="crewler_canvas_"))
+    base = clean(getattr(options, "streamflix_base", ""))
+    key = clean(getattr(options, "streamflix_key", ""))
+    dry_run = bool(getattr(options, "dry_run", False))
+    try:
+        candidates = find_canvas_candidates(item)
+        status, best, score = choose_canvas_candidate(item, candidates)
+        result["score"] = score
+        result["candidates"] = [
+            {
+                "video_id": row.get("video_id"),
+                "title": row.get("title"),
+                "artist": row.get("artist"),
+                "duration": row.get("duration"),
+                "score": row.get("score"),
+                "url": row.get("url"),
+            }
+            for row in candidates[:3]
+        ]
+        if status != "match" or not best:
+            result["status"] = "no_match" if status == "no_match" else "ambiguous"
+            result["error"] = (
+                "نسخهٔ مطمئنی برای Canvas پیدا نشد."
+                if status == "no_match"
+                else "چند ویدیوی نزدیک پیدا شد؛ برای جلوگیری از Canvas اشتباه رد شد."
+            )
+            if not dry_run:
+                report_canvas_status(base, key, item_id, "rejected", result["error"], best, score)
+            return result
+
+        downloaded = None
+        download_errors: list[str] = []
+        blocked: YtBlockedError | None = None
+        for attempt in [row for row in candidates if float(row.get("score") or 0) >= 0.6][:3]:
+            try:
+                downloaded = download_canvas_segment(
+                    attempt,
+                    workdir,
+                    getattr(options, "proxy", ""),
+                    getattr(options, "cookies", ""),
+                    getattr(options, "canvas_duration", 6.0),
+                )
+                best = attempt
+                break
+            except YtBlockedError as exc:
+                blocked = exc
+                download_errors.append(clean(str(exc))[:200])
+                break
+            except Exception as exc:
+                download_errors.append(clean(str(exc))[:200])
+        if not downloaded:
+            if blocked is not None:
+                result["status"] = "error"
+                result["error_kind"] = blocked.kind
+                result["error"] = clean(str(blocked))[:800]
+                return result
+            raise RuntimeError("دانلود Canvas ناموفق بود: " + " | ".join(download_errors[:2]))
+        source, info = downloaded
+        target = workdir / f"canvas_{int(item_id)}.mp4"
+        size_bytes = make_canvas_clip(
+            source, target,
+            getattr(options, "canvas_duration", 6.0),
+            getattr(options, "canvas_size", 640),
+        )
+        result["match"] = {
+            "video_id": best.get("video_id"),
+            "title": best.get("title"),
+            "artist": best.get("artist"),
+            "duration": best.get("duration"),
+            "score": best.get("score"),
+            "url": best.get("url"),
+        }
+        result["size_bytes"] = size_bytes
+        if dry_run:
+            result["status"] = "dry_run"
+            result["error"] = "برش Canvas انجام شد؛ آپلود به StreamFlix انجام نشد."
+            return result
+        payload = upload_canvas_file(
+            base, key, item_id, target, best, score,
+            getattr(options, "canvas_duration", 6.0),
+            getattr(options, "canvas_size", 640),
+            getattr(options, "canvas_status", ""),
+        )
+        result["status"] = "uploaded"
+        result["canvas_url"] = str(payload.get("url") or "")
+        return result
+    except YtBlockedError as exc:
+        result["status"] = "error"
+        result["error_kind"] = exc.kind
+        result["error"] = clean(str(exc))[:800]
+        return result
+    except Exception as exc:
+        result["status"] = "error"
+        result["error"] = clean(str(exc))[:800]
+        if not dry_run:
+            try:
+                report_canvas_status(base, key, item_id, "failed", result["error"], best if "best" in locals() else None,
+                                     result.get("score", 0.0))
+            except Exception:
+                pass
+        return result
+    finally:
+        keep = getattr(options, "keep_files", "")
+        if keep:
+            try:
+                dest = Path(keep)
+                dest.mkdir(parents=True, exist_ok=True)
+                for path in workdir.iterdir():
+                    try:
+                        shutil.copy2(path, dest / path.name)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- processing
 def process_item(item: dict, token: str, chat_id: str, options) -> dict:
     result = {

@@ -39,7 +39,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 
 
 def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -53,6 +53,10 @@ MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
 ITEM_DELAY = _env_float("CREWLER_ITEM_DELAY", 2.0)
 API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
 PROXY = os.environ.get("CREWLER_PROXY", "").strip()
+STREAMFLIX_BASE_URL = os.environ.get("STREAMFLIX_BASE_URL", "").strip().rstrip("/")
+STREAMFLIX_CANVAS_API_KEY = os.environ.get("STREAMFLIX_CANVAS_API_KEY", "").strip()
+CANVAS_SECONDS = max(3.0, min(15.0, _env_float("CREWLER_CANVAS_SECONDS", 6.0)))
+CANVAS_SIZE = max(240, min(1080, int(os.environ.get("CREWLER_CANVAS_SIZE", "640") or 640)))
 BOT_API = "https://api.telegram.org/bot{token}/{method}"
 INSTANCE = uuid.uuid4().hex[:8]
 STARTED_AT = time.time()
@@ -218,6 +222,7 @@ def _load_worker():
 
 WORKER = _load_worker()
 PROCESSOR = WORKER.process_item if WORKER else None
+CANVAS_PROCESSOR = getattr(WORKER, "process_canvas_item", None) if WORKER else None
 
 
 def _load_music():
@@ -328,6 +333,8 @@ def _redact(value, extra=()) -> str:
     """حذف توکن ربات‌ها (سروری و موقتِ کار) از متن خطاها."""
     text = str(value or "")
     secrets = [bot.get("token") or "" for bot in BOTS]
+    if STREAMFLIX_CANVAS_API_KEY:
+        secrets.append(STREAMFLIX_CANVAS_API_KEY)
     if isinstance(extra, str):
         secrets.append(extra)
     else:
@@ -351,6 +358,15 @@ class SelectionRequest(BaseModel):
     job_key: str = ""
     limit: int = Field(default=0, ge=0, le=MAX_ITEMS)
     dry_run: bool = False
+
+
+class CanvasJobRequest(BaseModel):
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+    dry_run: bool = False
+    job_key: str = ""
+    include_failed: bool = False
+    items: list[dict] | None = None
 
 
 app = FastAPI(title="Crewler Worker", version=VERSION)
@@ -435,7 +451,95 @@ def _set(job: dict, **values) -> None:
         job.update(values)
 
 
+def _run_canvas_job(job: dict) -> None:
+    """پردازش Canvas: خواندن صف از StreamFlix، برش کلیپ و آپلود مستقیم."""
+    if CANVAS_PROCESSOR is None or not WORKER:
+        _set(job, state="error", error="worker.py از Canvas پشتیبانی نمی‌کند.", finished=time.time())
+        return
+    if not STREAMFLIX_BASE_URL or not STREAMFLIX_CANVAS_API_KEY:
+        _set(job, state="error", error="STREAMFLIX_BASE_URL یا STREAMFLIX_CANVAS_API_KEY تنظیم نشده است.", finished=time.time())
+        return
+    options = SimpleNamespace(
+        proxy=PROXY,
+        cookies=COOKIES_PATH,
+        dry_run=bool(job.get("dry_run")),
+        keep_files="",
+        streamflix_base=STREAMFLIX_BASE_URL,
+        streamflix_key=STREAMFLIX_CANVAS_API_KEY,
+        canvas_duration=CANVAS_SECONDS,
+        canvas_size=CANVAS_SIZE,
+        canvas_status=str(job.get("canvas_status") or ""),
+    )
+    _set(job, state="running", started=time.time(), current=None)
+    LOG.info("canvas job %s started: limit=%s offset=%s", job["id"], job.get("limit"), job.get("offset"))
+    try:
+        items = [item for item in (job.get("items") or []) if isinstance(item, dict)]
+        if not items:
+            payload = WORKER.streamflix_canvas_pending(
+                STREAMFLIX_BASE_URL, STREAMFLIX_CANVAS_API_KEY,
+                job.get("limit", 20), job.get("offset", 0), bool(job.get("include_failed")),
+            )
+            items = [item for item in (payload.get("items") or []) if isinstance(item, dict)]
+            with LOCK:
+                job["items"] = items
+                job["total"] = len(items)
+        if not items:
+            _set(job, state="done", finished=time.time(), current=None, summary={})
+            LOG.info("canvas job %s done: nothing pending", job["id"])
+            return
+        for index, item in enumerate(items, start=1):
+            if job["_cancel"].is_set():
+                _set(job, state="cancelled", finished=time.time(), current=None)
+                return
+            _set(job, current={
+                "index": index,
+                "item_id": item.get("id"),
+                "title": str(item.get("title") or ""),
+                "artist": str(item.get("artist") or ""),
+            })
+            result = CANVAS_PROCESSOR(item, options)
+            if not isinstance(result, dict):
+                result = {"status": "error", "error": "پاسخ Canvas worker معتبر نبود."}
+            elif result.get("error"):
+                result["error"] = _redact(result["error"])
+            with LOCK:
+                job["results"].append(result)
+                job["done"] = index
+                job["summary"] = _summary(job["results"])
+            LOG.info(
+                "canvas job %s [%s/%s] %s: %s",
+                job["id"], index, len(items),
+                f"{item.get('artist', '')} - {item.get('title', '')}",
+                result.get("status"),
+            )
+            fatal_kind = str(result.get("error_kind") or "")
+            if fatal_kind in ("rate_limited", "bot_check"):
+                _set(
+                    job,
+                    state="error",
+                    error=str(result.get("error") or "دانلود Canvas به‌دلیل محدودیت یوتیوب متوقف شد."),
+                    error_kind=fatal_kind,
+                    finished=time.time(),
+                    current=None,
+                )
+                return
+            if ITEM_DELAY and index < len(items):
+                deadline = time.time() + ITEM_DELAY
+                while time.time() < deadline:
+                    if job["_cancel"].is_set():
+                        break
+                    time.sleep(min(0.5, max(0.0, deadline - time.time())))
+        _set(job, state="done", finished=time.time(), current=None)
+        LOG.info("canvas job %s done: %s", job["id"], job["summary"])
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("canvas job %s failed: %s: %s", job["id"], type(exc).__name__, _redact(exc))
+        _set(job, state="error", error=_redact(exc), finished=time.time(), current=None)
+
+
 def _run_job(job: dict) -> None:
+    if job.get("kind") == "canvas":
+        _run_canvas_job(job)
+        return
     items = job["items"]
     chat_id = job["destination"]["chat"]
     dry_run = job["dry_run"]
@@ -587,6 +691,7 @@ def health():
         "api_key_configured": bool(API_KEY),
         "cookies": bool(COOKIES_PATH),
         "music": bool(MUSIC),
+        "canvas": bool(CANVAS_PROCESSOR and STREAMFLIX_BASE_URL and STREAMFLIX_CANVAS_API_KEY),
         "queue": JOB_QUEUE.qsize(),
         "running": running,
         "jobs": total_jobs,
@@ -616,6 +721,79 @@ def upload_cookies(
         "logged_in": True,
         "version": VERSION,
         "instance": INSTANCE,
+    }
+
+
+@app.get("/diag/youtube")
+def diag_youtube(
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+    video_id: str = "dQw4w9WgXcQ",
+    clients: str = "",
+):
+    """آزمایش دانلود از یوتیوب با هر کلاینت yt-dlp برای تشخیص بلاک‌شدن IP سرور.
+
+    فقط نتیجهٔ کوتاه هر کلاینت برمی‌گردد؛ مقدار کوکی هرگز در پاسخ نیست.
+    """
+    _auth(x_api_key)
+    if PROCESSOR is None or WORKER is None:
+        raise HTTPException(status_code=503, detail="worker.py روی سرور پیدا نشد.")
+    try:
+        import yt_dlp
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail="yt-dlp روی سرور نصب نیست.") from None
+    vid = re.sub(r"[^A-Za-z0-9_-]", "", str(video_id or ""))[:20] or "dQw4w9WgXcQ"
+    if clients.strip():
+        names = [part.strip() for part in clients.split(",") if part.strip()]
+    else:
+        names = list(getattr(WORKER, "DEFAULT_CLIENTS", ()))
+    classify = getattr(WORKER, "classify_download_error", lambda text: "")
+    url = f"https://music.youtube.com/watch?v={vid}"
+    rows: list[dict] = []
+    for client in names:
+        options = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "socket_timeout": 20,
+            "retries": 0,
+            "extractor_retries": 0,
+        }
+        if PROXY:
+            options["proxy"] = PROXY
+        if COOKIES_PATH:
+            options["cookiefile"] = COOKIES_PATH
+        if client and client != "default":
+            options["extractor_args"] = {"youtube": {"player_client": [client]}}
+        started = time.time()
+        row: dict = {"client": client, "ok": False, "seconds": 0.0}
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=False)
+            formats = info.get("formats") if isinstance(info, dict) else None
+            row.update(
+                ok=bool(formats),
+                formats=len(formats or []),
+                title=str((info or {}).get("title") or "")[:80],
+            )
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            row.update(
+                ok=False,
+                error_kind=classify(text),
+                error=_redact(text.replace("\n", " ")[:200]),
+            )
+        row["seconds"] = round(time.time() - started, 1)
+        rows.append(row)
+    return {
+        "ok": True,
+        "version": VERSION,
+        "instance": INSTANCE,
+        "video_id": vid,
+        "cookies": bool(COOKIES_PATH),
+        "proxy": bool(PROXY),
+        "yt_dlp": str(getattr(yt_dlp, "version", None).__version__ if getattr(yt_dlp, "version", None) else ""),
+        "any_ok": any(row.get("ok") for row in rows),
+        "results": rows,
     }
 
 
@@ -864,6 +1042,68 @@ def create_job(
     return {"ok": True, "job_id": job_id, "state": "queued", "total": len(items)}
 
 
+@app.post("/canvas/jobs", status_code=202)
+def create_canvas_job(
+    req: CanvasJobRequest,
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    """ثبت کار Canvas: صف آهنگ‌های بدون Canvas را از StreamFlix می‌خواند و کلیپ می‌سازد."""
+    _auth(x_api_key)
+    if CANVAS_PROCESSOR is None:
+        raise HTTPException(status_code=503, detail="worker.py روی سرور از Canvas پشتیبانی نمی‌کند.")
+    if not STREAMFLIX_BASE_URL or not STREAMFLIX_CANVAS_API_KEY:
+        raise HTTPException(status_code=503, detail="STREAMFLIX_BASE_URL یا STREAMFLIX_CANVAS_API_KEY تنظیم نشده است.")
+    job_key = str(req.job_key or "").strip()[:120]
+    if job_key:
+        with LOCK:
+            existing_id = RECENT_KEYS.get(job_key)
+            existing = JOBS.get(existing_id) if existing_id else None
+            if existing is None:
+                existing = next((job for job in JOBS.values() if job.get("job_key") == job_key), None)
+        if existing:
+            return {"ok": True, "job_id": existing["id"], "state": existing["state"],
+                    "total": existing.get("total", 0), "resumed": True}
+    job_id = uuid.uuid4().hex[:12]
+    items = [item for item in (req.items or []) if isinstance(item, dict)]
+    job = {
+        "id": job_id,
+        "kind": "canvas",
+        "state": "queued",
+        "created": time.time(),
+        "started": None,
+        "finished": None,
+        "total": len(items),
+        "done": 0,
+        "destination": {},
+        "bot_id": "",
+        "bot_label": "",
+        "bot_source": "",
+        "job_key": job_key,
+        "dry_run": bool(req.dry_run),
+        "limit": int(req.limit),
+        "offset": int(req.offset),
+        "include_failed": bool(req.include_failed),
+        "canvas_status": "",
+        "current": None,
+        "results": [],
+        "summary": {},
+        "error": "",
+        "error_kind": "",
+        "items": items,
+        "_cancel": threading.Event(),
+        "_token": "",
+    }
+    with LOCK:
+        JOBS[job_id] = job
+        if job_key:
+            RECENT_KEYS[job_key] = job_id
+            while len(RECENT_KEYS) > 300:
+                RECENT_KEYS.pop(next(iter(RECENT_KEYS)))
+    JOB_QUEUE.put(job_id)
+    LOG.info("canvas job %s queued: limit=%s offset=%s", job_id, req.limit, req.offset)
+    return {"ok": True, "job_id": job_id, "state": "queued", "total": len(items)}
+
+
 @app.get("/jobs")
 def list_jobs(x_api_key: str = Header(default="", alias="X-API-Key")):
     _auth(x_api_key)
@@ -874,6 +1114,7 @@ def list_jobs(x_api_key: str = Header(default="", alias="X-API-Key")):
             "jobs": [
                 {
                     "id": job["id"],
+                    "kind": job.get("kind") or "music",
                     "state": job["state"],
                     "created": job["created"],
                     "total": job["total"],
