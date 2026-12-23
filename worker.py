@@ -225,6 +225,40 @@ def find_candidates(item: dict, limit: int = 8) -> list[dict]:
     candidates: list[dict] = []
     seen: set[str] = set()
 
+    provider = clean(item.get("provider")).lower()
+    direct_url = clean(item.get("url"))
+    selected_video = clean(item.get("video_id"))
+    if provider in ("youtube", "ytmusic") and not selected_video and item.get("id"):
+        selected_video = clean(item.get("id"))
+    if provider in ("youtube", "ytmusic") and selected_video:
+        candidates.append(
+            {
+                "video_id": selected_video,
+                "url": f"https://music.youtube.com/watch?v={selected_video}",
+                "title": clean(item.get("title")),
+                "artist": clean(item.get("artist")),
+                "album": clean(item.get("album")),
+                "duration": int(item.get("duration") or 0),
+                "thumbnail": clean(item.get("cover")),
+                "source": "selected",
+            }
+        )
+        seen.add(selected_video)
+    elif provider == "soundcloud" and direct_url:
+        # SoundCloud با yt-dlp مستقیم قابل دانلود است؛ اگر نشد، جستجوی یوتیوب جایگزین می‌شود.
+        candidates.append(
+            {
+                "video_id": "",
+                "url": direct_url,
+                "title": clean(item.get("title")),
+                "artist": clean(item.get("artist")),
+                "album": clean(item.get("album")),
+                "duration": int(item.get("duration") or 0),
+                "thumbnail": clean(item.get("cover")),
+                "source": "soundcloud",
+            }
+        )
+
     yt = _ytmusic()
     if yt is not None:
         queries = []
@@ -288,6 +322,48 @@ def choose_candidate(item: dict, candidates: list[dict]) -> tuple[str, dict | No
     return "match", best, best_score
 
 
+RATE_LIMIT_RE = re.compile(
+    r"rate[- ]?limit|too many requests|http error 429|status code 429",
+    re.IGNORECASE,
+)
+BOT_CHECK_RE = re.compile(
+    r"not a bot|confirm you.?re not a bot|sign in to confirm",
+    re.IGNORECASE,
+)
+
+
+class YtBlockedError(RuntimeError):
+    """خطای سراسری یوتیوب (rate-limit یا bot-check) که تلاش بیشتر را بی‌فایده/مضر می‌کند."""
+
+    def __init__(self, kind: str, message: str, detail: str = "") -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.detail = detail
+
+
+def classify_download_error(text: str) -> str:
+    value = str(text or "")
+    if RATE_LIMIT_RE.search(value):
+        return "rate_limited"
+    if BOT_CHECK_RE.search(value):
+        return "bot_check"
+    return ""
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        return max(minimum, float(os.environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(float(os.environ.get(name, "") or default)))
+    except (TypeError, ValueError):
+        return default
+
+
 # ------------------------------------------------------------------ download
 def _ydl_options(workdir: Path, proxy: str, cookies: str, client: str | None) -> dict:
     options = {
@@ -296,8 +372,10 @@ def _ydl_options(workdir: Path, proxy: str, cookies: str, client: str | None) ->
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "retries": 4,
-        "fragment_retries": 4,
+        "retries": _env_int("CREWLER_YT_RETRIES", 2, 0),
+        "fragment_retries": _env_int("CREWLER_YT_FRAGMENT_RETRIES", 2, 0),
+        "extractor_retries": _env_int("CREWLER_YT_EXTRACTOR_RETRIES", 1, 0),
+        "sleep_interval_requests": _env_float("CREWLER_YT_REQUEST_DELAY", 0.5),
         "socket_timeout": 30,
         "prefer_ffmpeg": True,
     }
@@ -336,6 +414,17 @@ def _client_order() -> list[str | None]:
     return list(dict.fromkeys(order))
 
 
+def _download_pairs(urls: list[str]) -> list[tuple[str | None, str]]:
+    """جفت (کلاینت، آدرس) به ترتیب؛ اول همهٔ کلاینت‌ها روی آدرس اصلی."""
+    pairs: list[tuple[str | None, str]] = []
+    for url in dict.fromkeys(urls):
+        for client in _client_order():
+            pair = (client if "youtu" in url else None, url)
+            if pair not in pairs:
+                pairs.append(pair)
+    return pairs
+
+
 def download_audio(candidate: dict, workdir: Path, proxy: str = "", cookies: str = "") -> tuple[Path, dict]:
     if yt_dlp is None:
         raise RuntimeError("yt-dlp نصب نیست؛ ابتدا «pip install -U yt-dlp» را اجرا کنید.")
@@ -345,21 +434,45 @@ def download_audio(candidate: dict, workdir: Path, proxy: str = "", cookies: str
         urls.insert(0, f"https://music.youtube.com/watch?v={video_id}")
     if video_id:
         urls.append(f"https://www.youtube.com/watch?v={video_id}")
-    errors = []
-    for client in _client_order():
-        for url in dict.fromkeys(urls):
-            try:
-                with yt_dlp.YoutubeDL(_ydl_options(workdir, proxy, cookies, client)) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                path = Path(ydl.prepare_filename(info))
-                if not path.exists():
-                    matches = list(workdir.glob(f"{info.get('id', video_id)}.*"))
-                    path = matches[0] if matches else path
-                if path.exists():
-                    return path, info
-                errors.append(f"فایل دانلودشده پیدا نشد ({url})")
-            except Exception as exc:
-                errors.append(str(exc)[:240])
+
+    attempts = _download_pairs(urls)
+    max_attempts = _env_int("CREWLER_YT_MAX_ATTEMPTS", 3, 1)
+    attempts = attempts[:max_attempts]
+    retry_delay = _env_float("CREWLER_YT_RETRY_DELAY", 1.0)
+    errors: list[str] = []
+    bot_checks = 0
+    for index, (client, url) in enumerate(attempts, start=1):
+        try:
+            with yt_dlp.YoutubeDL(_ydl_options(workdir, proxy, cookies, client)) as ydl:
+                info = ydl.extract_info(url, download=True)
+            path = Path(ydl.prepare_filename(info))
+            if not path.exists():
+                matches = list(workdir.glob(f"{info.get('id', video_id)}.*"))
+                path = matches[0] if matches else path
+            if path.exists():
+                return path, info
+            errors.append(f"فایل دانلودشده پیدا نشد ({url})")
+        except Exception as exc:
+            text = str(exc)
+            kind = classify_download_error(text)
+            errors.append(text[:240])
+            if kind == "rate_limited":
+                raise YtBlockedError(
+                    "rate_limited",
+                    "یوتیوب دانلود را موقتاً محدود کرده است (rate-limit)؛ چند دقیقه صبر کنید و دوباره تلاش کنید.",
+                    text[:240],
+                ) from exc
+            if kind == "bot_check":
+                bot_checks += 1
+                if bot_checks >= 2:
+                    raise YtBlockedError(
+                        "bot_check",
+                        "یوتیوب نشست را نپذیرفت (Sign in to confirm you're not a bot)؛ کوکی یوتیوب نامعتبر یا منقضی است. "
+                        "روی کامپیوتر یک بار tools\\refresh-youtube-cookies.cmd --login و سپس --push را اجرا کنید.",
+                        text[:240],
+                    ) from exc
+        if index < len(attempts) and retry_delay:
+            time.sleep(retry_delay)
     raise RuntimeError("دانلود ناموفق بود: " + " | ".join(errors[:3]))
 
 
@@ -508,6 +621,7 @@ def process_item(item: dict, token: str, chat_id: str, options) -> dict:
         "match": None,
         "candidates": [],
         "error": "",
+        "error_kind": "",
     }
     if (item.get("kind") or "track") != "track":
         result["error"] = "فقط آهنگ قابل پردازش است."
@@ -537,13 +651,44 @@ def process_item(item: dict, token: str, chat_id: str, options) -> dict:
             result["status"] = "no_match"
             result["error"] = "نسخهٔ مطمئنی در YouTube Music پیدا نشد."
             return result
-        result["match"] = result["candidates"][0] if result["candidates"] else None
         if status == "ambiguous":
+            result["match"] = result["candidates"][0] if result["candidates"] else None
             result["status"] = "ambiguous"
             result["error"] = "چند نسخهٔ نزدیک پیدا شد؛ برای جلوگیری از ارسال نسخهٔ اشتباه رد شد."
             return result
 
-        source, info = download_audio(best, workdir, options.proxy, options.cookies)
+        # اگر بهترین منبع (مثلاً SoundCloud) دانلود نشد، گزینه‌های بعدی امتحان می‌شوند.
+        # اما خطای سراسری یوتیوب (rate-limit/bot-check) تلاش روی کاندید بعدی را متوقف می‌کند.
+        downloaded = None
+        download_errors: list[str] = []
+        blocked: YtBlockedError | None = None
+        for attempt in [row for row in candidates if float(row.get("score") or 0) >= 0.6][:3]:
+            try:
+                downloaded = download_audio(attempt, workdir, options.proxy, options.cookies)
+                best = attempt
+                break
+            except YtBlockedError as exc:
+                blocked = exc
+                download_errors.append(clean(str(exc))[:200])
+                break
+            except Exception as exc:
+                download_errors.append(clean(str(exc))[:200])
+        if not downloaded:
+            if blocked is not None:
+                result["status"] = "error"
+                result["error_kind"] = blocked.kind
+                result["error"] = clean(str(blocked))[:800]
+                return result
+            raise RuntimeError("دانلود ناموفق بود: " + " | ".join(download_errors[:2]))
+        source, info = downloaded
+        result["match"] = {
+            "video_id": best.get("video_id"),
+            "title": best.get("title"),
+            "artist": best.get("artist"),
+            "duration": best.get("duration"),
+            "score": best.get("score"),
+            "url": best.get("url"),
+        }
         cover = fetch_cover(item, best)
         cover_bytes = cover[0] if cover else None
         thumb_bytes = cover[1] if cover else None
@@ -644,14 +789,23 @@ def main(argv: list[str] | None = None) -> int:
 
     started = time.time()
     results = []
+    stopped_by = ""
     for index, item in enumerate(items, start=1):
         print(f"[{index}/{len(items)}] {item.get('artist', '')} — {item.get('title', '')}")
         result = process_item(item, token, chat_id, args)
         results.append(result)
         print(f"  نتیجه: {result['status']}  score={result.get('score', 0)}"
               f"{'  ' + result['error'] if result.get('error') else ''}")
+        if result.get("error_kind") in ("rate_limited", "bot_check"):
+            stopped_by = str(result.get("error_kind") or "")
+            print(f"  توقف کار به‌دلیل محدودیت یوتیوب ({stopped_by})؛ بقیهٔ آهنگ‌ها در این اجرا پردازش نشدند.")
+            print("")
+            break
         if result["status"] == "uploaded":
             time.sleep(1.2)
+        item_delay = _env_float("CREWLER_ITEM_DELAY", 2.0)
+        if index < len(items) and item_delay:
+            time.sleep(item_delay)
         print("")
 
     summary = {}
@@ -665,6 +819,7 @@ def main(argv: list[str] | None = None) -> int:
         "destination": {"chat": chat_id, "title": destination.get("title", "")},
         "elapsed_seconds": elapsed,
         "summary": summary,
+        "stopped_by": stopped_by,
         "results": results,
     }
     out_path = Path(args.out)

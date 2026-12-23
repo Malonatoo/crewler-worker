@@ -14,6 +14,7 @@
     CREWLER_COOKIES_B64 کوکی‌های یوتیوب به‌صورت Base64 (اختیاری)
     CREWLER_PROXY       پروکسی yt-dlp مثلاً http://127.0.0.1:8080 (اختیاری)
     CREWLER_MAX_ITEMS   حداکثر تعداد آهنگ در هر کار (پیش‌فرض ۳۰۰)
+    CREWLER_ITEM_DELAY  مکث بین آهنگ‌ها برای کاهش خطر محدودیت یوتیوب/تلگرام (ثانیه، پیش‌فرض ۲)
     PORT                پورت سرویس (پیش‌فرض ۷۸۶۰)
 """
 
@@ -38,8 +39,18 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        return max(minimum, float(os.environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+
 MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
+ITEM_DELAY = _env_float("CREWLER_ITEM_DELAY", 2.0)
 API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
 PROXY = os.environ.get("CREWLER_PROXY", "").strip()
 BOT_API = "https://api.telegram.org/bot{token}/{method}"
@@ -428,8 +439,30 @@ def _run_job(job: dict) -> None:
                 f"{item.get('artist', '')} - {item.get('title', '')}",
                 result.get("status"),
             )
+            fatal_kind = str(result.get("error_kind") or "")
+            if fatal_kind in ("rate_limited", "bot_check"):
+                message = str(
+                    result.get("error")
+                    or "دانلود روی سرور به‌دلیل محدودیت یوتیوب متوقف شد."
+                )
+                _set(
+                    job,
+                    state="error",
+                    error=message,
+                    error_kind=fatal_kind,
+                    finished=time.time(),
+                    current=None,
+                )
+                LOG.warning("job %s stopped: youtube %s", job["id"], fatal_kind)
+                return
             if result.get("status") == "uploaded":
                 time.sleep(1.2)
+            if ITEM_DELAY and index < len(items):
+                deadline = time.time() + ITEM_DELAY
+                while time.time() < deadline:
+                    if job["_cancel"].is_set():
+                        break
+                    time.sleep(min(0.5, max(0.0, deadline - time.time())))
         _set(job, state="done", finished=time.time(), current=None)
         LOG.info("job %s done: %s", job["id"], job["summary"])
     except Exception as exc:  # noqa: BLE001
@@ -726,6 +759,7 @@ def create_job(
         "results": [],
         "summary": {},
         "error": "",
+        "error_kind": "",
         "items": items,
         "_cancel": threading.Event(),
         "_token": client_token,
