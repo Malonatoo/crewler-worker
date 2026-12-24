@@ -43,7 +43,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 
 
 def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -55,6 +55,7 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
 
 MAX_ITEMS = max(1, int(os.environ.get("CREWLER_MAX_ITEMS", "300") or 300))
 ITEM_DELAY = _env_float("CREWLER_ITEM_DELAY", 2.0)
+YT_BLOCK_LIMIT = max(1, int(os.environ.get("CREWLER_YT_BLOCK_LIMIT", "3") or 3))
 API_KEY = os.environ.get("CREWLER_API_KEY", "").strip()
 PROXY = os.environ.get("CREWLER_PROXY", "").strip()
 STREAMFLIX_BASE_URL = os.environ.get("STREAMFLIX_BASE_URL", "").strip().rstrip("/")
@@ -295,6 +296,38 @@ def _parse_youtube_cookies(raw: str) -> list[dict]:
     return cookies
 
 
+def _verify_youtube_cookies(cookies: list[dict], attempts: int = 2) -> bool | None:
+    """بررسی آنلاین نشست ورود یوتیوب از IP همین سرور (بدون افشای مقدار کوکی)."""
+    jar = "; ".join(
+        f"{cookie['name']}={cookie['value']}"
+        for cookie in cookies
+        if cookie.get("name") and cookie.get("value")
+    )
+    if not jar:
+        return False
+    headers = {
+        "Cookie": jar,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    attempts = max(1, int(attempts or 1))
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(
+                "https://www.youtube.com/feed/you",
+                headers=headers,
+                timeout=20,
+            )
+            return '"LOGGED_IN":true' in (response.text or "").replace(" ", "")
+        except requests.RequestException:
+            if attempt < attempts:
+                time.sleep(1.5)
+    return None
+
+
 def _store_cookies(raw: str) -> int:
     """نوشتن اتمیک کوکی روی دیسک و فعال کردن آن برای کارهای بعدی."""
     global COOKIES_PATH
@@ -302,6 +335,20 @@ def _store_cookies(raw: str) -> int:
     names = {cookie["name"] for cookie in cookies}
     if not cookies or not (names & {"SID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"}):
         raise HTTPException(status_code=400, detail="فایل کوکی، نشست ورود یوتیوب معتبر نداشت.")
+    online = _verify_youtube_cookies(cookies)
+    if online is False:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "یوتیوب این کوکی را از IP سرور نپذیرفت (نشست ورود معتبر نیست یا کوکی منقضی/ناقص است). "
+                "در مرورگر با حساب گوگل وارد youtube.com شوید و خروجی کامل (شامل کوکی‌های HttpOnly) بگیرید."
+            ),
+        )
+    if online is None:
+        raise HTTPException(
+            status_code=502,
+            detail="بررسی آنلاین کوکی از سرور ممکن نشد؛ چند لحظه بعد دوباره تلاش کنید.",
+        )
     path = Path(tempfile.gettempdir()) / "crewler_cookies.txt"
     tmp = path.with_name(f"crewler_cookies_{INSTANCE}.tmp")
     try:
@@ -575,6 +622,7 @@ def _run_job(job: dict) -> None:
         job["id"], len(items), chat_id,
         job.get("bot_id") or "-", job.get("bot_source") or "server",
     )
+    block_streak = 0
     try:
         for index, item in enumerate(items, start=1):
             if job["_cancel"].is_set():
@@ -602,7 +650,7 @@ def _run_job(job: dict) -> None:
                 result.get("status"),
             )
             fatal_kind = str(result.get("error_kind") or "")
-            if fatal_kind in ("rate_limited", "bot_check"):
+            if fatal_kind == "rate_limited":
                 message = str(
                     result.get("error")
                     or "دانلود روی سرور به‌دلیل محدودیت یوتیوب متوقف شد."
@@ -617,6 +665,32 @@ def _run_job(job: dict) -> None:
                 )
                 LOG.warning("job %s stopped: youtube %s", job["id"], fatal_kind)
                 return
+            if fatal_kind == "bot_check":
+                # A bot-check can be specific to one video; keep going with the
+                # next songs and only stop after several consecutive blocks.
+                block_streak += 1
+                if block_streak >= YT_BLOCK_LIMIT:
+                    message = (
+                        f"یوتیوب {block_streak} آهنگ پشت‌سرهم را نپذیرفت (Sign in to confirm you're not a bot)؛ "
+                        "کوکی یوتیوب معتبر/کامل نیست یا منقضی شده است. از «سرور و ربات‌ها → کوکی یوتیوب سرور» "
+                        "فایل کوکی تازه و کامل (شامل کوکی‌های HttpOnly) را آپلود کنید؛ سپس «ادامهٔ صف» را بزنید."
+                    )
+                    _set(
+                        job,
+                        state="error",
+                        error=message,
+                        error_kind=fatal_kind,
+                        finished=time.time(),
+                        current=None,
+                    )
+                    LOG.warning("job %s stopped: youtube %s x%s", job["id"], fatal_kind, block_streak)
+                    return
+                LOG.warning(
+                    "job %s item %s rejected by youtube (%s), trying next song (%s/%s)",
+                    job["id"], index, fatal_kind, block_streak, YT_BLOCK_LIMIT,
+                )
+            else:
+                block_streak = 0
             if result.get("status") == "uploaded":
                 time.sleep(1.2)
             if ITEM_DELAY and index < len(items):

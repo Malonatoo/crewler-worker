@@ -365,6 +365,20 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
 
 
 # ------------------------------------------------------------------ download
+def _js_runtime_options() -> dict:
+    """رانتایم JS برای حل چالش‌های یوتیوب (روی سرور Deno نصب است؛ در ویندوز Node)."""
+    raw = os.environ.get("CREWLER_YT_JS_RUNTIMES", "").strip()
+    names = []
+    if raw:
+        names = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    elif os.name == "nt":
+        for name in ("node", "deno", "bun"):
+            if shutil.which(name):
+                names = [name]
+                break
+    return {name: {} for name in names if name in ("node", "deno", "bun", "quickjs")}
+
+
 def _ydl_options(workdir: Path, proxy: str, cookies: str, client: str | None) -> dict:
     options = {
         "format": "bestaudio/best",
@@ -382,9 +396,24 @@ def _ydl_options(workdir: Path, proxy: str, cookies: str, client: str | None) ->
     if proxy:
         options["proxy"] = proxy
     if cookies:
+        # yt-dlp after each request rewrites/rotates the cookiefile (for example
+        # __Secure-1PSIDTS). Never let it touch the shared source file: work on
+        # a throwaway copy per workdir so concurrent/next jobs keep the full
+        # original login cookie set.
+        source = Path(cookies)
+        try:
+            if source.is_file():
+                copy = workdir / f".cookies-{client or 'default'}.txt"
+                shutil.copyfile(source, copy)
+                cookies = str(copy)
+        except OSError:
+            pass
         options["cookiefile"] = cookies
     if client:
         options["extractor_args"] = {"youtube": {"player_client": [client]}}
+    js_runtimes = _js_runtime_options()
+    if js_runtimes:
+        options["js_runtimes"] = js_runtimes
     return options
 
 
@@ -463,17 +492,19 @@ def download_audio(candidate: dict, workdir: Path, proxy: str = "", cookies: str
                     text[:240],
                 ) from exc
             if kind == "bot_check":
+                # This can be specific to one video/client, not a dead session:
+                # try the remaining attempts and let the caller try other
+                # candidates before deciding the whole job is blocked.
                 bot_checks += 1
-                if bot_checks >= 2:
-                    raise YtBlockedError(
-                        "bot_check",
-                        "یوتیوب نشست را نپذیرفت (Sign in to confirm you're not a bot)؛ کوکی یوتیوب نامعتبر یا منقضی است. "
-                        "در برنامه از «سرور و ربات‌ها → کوکی یوتیوب سرور» فایل کوکی تازه را آپلود کنید "
-                        "یا روی کامپیوتر یک بار tools\\refresh-youtube-cookies.cmd --login را اجرا کنید؛ سپس «ادامهٔ صف» را بزنید.",
-                        text[:240],
-                    ) from exc
         if index < len(attempts) and retry_delay:
             time.sleep(retry_delay)
+    if bot_checks:
+        raise YtBlockedError(
+            "bot_check",
+            "یوتیوب این نسخه از آهنگ را بدون نشست ورود نپذیرفت (Sign in to confirm you're not a bot)؛ "
+            "کوکی یوتیوب کامل/معتبر نیست یا این نسخه از آهنگ محدود شده است.",
+            " | ".join(errors[:2])[:240],
+        )
     raise RuntimeError("دانلود ناموفق بود: " + " | ".join(errors[:3]))
 
 
@@ -770,6 +801,9 @@ def download_canvas_segment(candidate: dict, workdir: Path, proxy: str = "", coo
                 options["cookiefile"] = cookies
             if client and "youtu" in url:
                 options["extractor_args"] = {"youtube": {"player_client": [client]}}
+            js_runtimes = _js_runtime_options()
+            if js_runtimes:
+                options["js_runtimes"] = js_runtimes
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(url, download=True)
             path = Path(ydl.prepare_filename(info))
@@ -1096,7 +1130,8 @@ def process_item(item: dict, token: str, chat_id: str, options) -> dict:
             return result
 
         # اگر بهترین منبع (مثلاً SoundCloud) دانلود نشد، گزینه‌های بعدی امتحان می‌شوند.
-        # اما خطای سراسری یوتیوب (rate-limit/bot-check) تلاش روی کاندید بعدی را متوقف می‌کند.
+        # rate-limit سراسری است و تلاش را متوقف می‌کند؛ bot-check ممکن است
+        # مخصوص همین ویدیو باشد، پس کاندید بعدی امتحان می‌شود.
         downloaded = None
         download_errors: list[str] = []
         blocked: YtBlockedError | None = None
@@ -1108,7 +1143,8 @@ def process_item(item: dict, token: str, chat_id: str, options) -> dict:
             except YtBlockedError as exc:
                 blocked = exc
                 download_errors.append(clean(str(exc))[:200])
-                break
+                if exc.kind == "rate_limited":
+                    break
             except Exception as exc:
                 download_errors.append(clean(str(exc))[:200])
         if not downloaded:
@@ -1228,17 +1264,30 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
     results = []
     stopped_by = ""
+    block_streak = 0
+    block_limit = _env_int("CREWLER_YT_BLOCK_LIMIT", 3, 1)
     for index, item in enumerate(items, start=1):
         print(f"[{index}/{len(items)}] {item.get('artist', '')} — {item.get('title', '')}")
         result = process_item(item, token, chat_id, args)
         results.append(result)
         print(f"  نتیجه: {result['status']}  score={result.get('score', 0)}"
               f"{'  ' + result['error'] if result.get('error') else ''}")
-        if result.get("error_kind") in ("rate_limited", "bot_check"):
-            stopped_by = str(result.get("error_kind") or "")
-            print(f"  توقف کار به‌دلیل محدودیت یوتیوب ({stopped_by})؛ بقیهٔ آهنگ‌ها در این اجرا پردازش نشدند.")
+        kind = str(result.get("error_kind") or "")
+        if kind == "rate_limited":
+            stopped_by = kind
+            print(f"  توقف کار به‌دلیل محدودیت یوتیوب ({kind})؛ بقیهٔ آهنگ‌ها در این اجرا پردازش نشدند.")
             print("")
             break
+        if kind == "bot_check":
+            block_streak += 1
+            if block_streak >= block_limit:
+                stopped_by = kind
+                print(f"  توقف کار: {block_streak} آهنگ پشت‌سرهم توسط یوتیوب رد شدند ({kind})؛ کوکی یوتیوب معتبر/کامل نیست.")
+                print("")
+                break
+            print(f"  این آهنگ رد شد و رد می‌شود؛ آهنگ بعدی امتحان می‌شود ({block_streak}/{block_limit}).")
+        else:
+            block_streak = 0
         if result["status"] == "uploaded":
             time.sleep(1.2)
         item_delay = _env_float("CREWLER_ITEM_DELAY", 2.0)
