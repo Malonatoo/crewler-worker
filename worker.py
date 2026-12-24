@@ -672,7 +672,7 @@ def _canvas_score_candidate(item: dict, candidate: dict) -> float:
     return round(max(0.0, min(1.0, score)), 4)
 
 
-def find_canvas_candidates(item: dict, limit: int = 8) -> list[dict]:
+def find_canvas_candidates(item: dict, limit: int = 8, proxy: str = "") -> list[dict]:
     """پیدا کردن ویدیوی رسمی/مناسب یوتیوب برای ساخت Canvas یک آهنگ."""
     query = clean(f"{item.get('artist', '')} {item.get('title', '')} official video") or clean(item.get("title"))
     candidates: list[dict] = []
@@ -701,7 +701,7 @@ def find_canvas_candidates(item: dict, limit: int = 8) -> list[dict]:
             "thumbnail": clean(item.get("thumb", "")),
         }, "source")
 
-    yt = _ytmusic()
+    yt = None if clean(proxy) else _ytmusic()
     if yt is not None:
         queries = [f"{item.get('artist', '')} {item.get('title', '')} official video".strip(),
                    f"{item.get('artist', '')} {item.get('title', '')}".strip()]
@@ -729,6 +729,8 @@ def find_canvas_candidates(item: dict, limit: int = 8) -> list[dict]:
                 "noplaylist": True,
                 "socket_timeout": 25,
             }
+            if clean(proxy):
+                options["proxy"] = clean(proxy)
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
             for row in (info or {}).get("entries") or []:
@@ -1045,7 +1047,7 @@ def process_canvas_item(item: dict, options) -> dict:
     key = clean(getattr(options, "streamflix_key", ""))
     dry_run = bool(getattr(options, "dry_run", False))
     try:
-        candidates = find_canvas_candidates(item)
+        candidates = find_canvas_candidates(item, proxy=getattr(options, "proxy", ""))
         status, best, score = choose_canvas_candidate(item, candidates)
         result["score"] = score
         result["candidates"] = [
