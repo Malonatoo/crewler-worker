@@ -895,6 +895,41 @@ def streamflix_canvas_pending(base: str, key: str, limit: int = 20, offset: int 
     return payload
 
 
+def streamflix_canvas_list(base: str, key: str, state: str = "ready", limit: int = 100,
+                           offset: int = 0, q: str = "", include_failed: bool = True) -> dict:
+    """فهرست آهنگ‌های دارای Canvas آماده یا بدون Canvas از StreamFlix."""
+    base = clean(base).rstrip("/")
+    if not base:
+        raise RuntimeError("آدرس StreamFlix (STREAMFLIX_BASE_URL) تنظیم نشده است.")
+    if not clean(key):
+        raise RuntimeError("کلید Canvas (STREAMFLIX_CANVAS_API_KEY) تنظیم نشده است.")
+    st = "not_ready" if str(state or "").strip().lower() in ("not_ready", "not-ready", "missing", "pending") else "ready"
+    params = {
+        "state": st,
+        "limit": max(1, min(500, int(limit or 100))),
+        "offset": max(0, int(offset or 0)),
+    }
+    query = clean(q)[:80]
+    if query:
+        params["q"] = query
+    if st == "not_ready" and not include_failed:
+        params["include_failed"] = "0"
+    response = _SESSION.get(
+        f"{base}/api/admin/canvas/items",
+        params=params,
+        headers={"X-API-Key": clean(key)},
+        timeout=45,
+    )
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code != 200 or not payload.get("ok"):
+        detail = payload.get("error") if isinstance(payload, dict) else ""
+        raise RuntimeError(f"دریافت فهرست آهنگ‌های Canvas ناموفق بود ({response.status_code}): {detail or response.text[:200]}")
+    return payload
+
+
 def streamflix_canvas_stats(base: str, key: str) -> dict:
     """آمار تعداد Canvasها بر اساس وضعیت در StreamFlix."""
     base = clean(base).rstrip("/")

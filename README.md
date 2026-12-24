@@ -105,6 +105,7 @@ docker compose up -d --build
 | `GET /jobs` | ۳۰ کار آخر |
 | `POST /canvas/jobs` | ثبت کار ساخت Canvas؛ بدنه: `{ "limit": 20, "offset": 0, "dry_run": false }` |
 | `GET /canvas/status` | وضعیت Canvas: تنظیم بودن سرور، آمار StreamFlix و تعداد آهنگ‌های بدون Canvas (برای کارت UI برنامه) |
+| `GET /canvas/library` | فهرست آهنگ‌های دارای Canvas آماده و آهنگ‌های بدون Canvas؛ پارامترها: `q`، `ready_limit/ready_offset`، `not_ready_limit/not_ready_offset` |
 | `GET /jobs/{id}` | وضعیت و نتیجهٔ کار Canvas هم با همان مسیر قابل پیگیری است |
 
 ## Canvas (آواتار متحرک روی کاور آهنگ)
@@ -115,7 +116,7 @@ docker compose up -d --build
 - موارد مشکوک (`ambiguous`) یا بدون تطبیق (`no_match`) خودکار رد می‌شوند و در StreamFlix با وضعیت `rejected` ثبت می‌شوند
 - خطای موقت با وضعیت `failed` ثبت می‌شود تا در اجرای بعدی با `include_failed=true` دوباره بررسی شود
 - `bot_check` برای یک ویدیو فقط همان آهنگ را رد می‌کند؛ کار بعد از ۳ آهنگ پشت‌سرهم ردشده متوقف می‌شود (`CREWLER_YT_BLOCK_LIMIT`)
-- در برنامهٔ ویندوز: **سرور و ربات‌ها → Canvas آهنگ‌ها**؛ دکمهٔ «بروزرسانی وضعیت» آمار StreamFlix را نشان می‌دهد و «ساخت Canvas» کار آزمایشی/واقعی ثبت می‌کند
+- در برنامهٔ ویندوز: **سرور و ربات‌ها → Canvas آهنگ‌ها**؛ دو فهرست «آماده (Canvas دارد)» و «هنوز Canvas ندارد» با جستجو و صفحه‌بندی نمایش داده می‌شود. «ساخت Canvas روی سرور» کار Render را ثبت می‌کند (بدون پیش‌نمایش محلی)؛ «ساخت محلی + پیش‌نمایش» کلیپ را روی همین کامپیوتر می‌سازد و پیش از آپلود به StreamFlix نمایش می‌دهد تا کاربر تأیید یا حذف کند.
 - اجرای مستقیم بدون سرور: `python canvas_worker.py --base https://app.zalzalac.com --key KEY --limit 5`
 
 نمونهٔ تست:

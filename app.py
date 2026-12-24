@@ -43,7 +43,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.6.6"
+VERSION = "1.6.7"
 
 
 def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -1312,6 +1312,63 @@ def canvas_status(
                 "error": str(latest.get("error") or "")[:300],
             }
     return result
+
+
+@app.get("/canvas/library")
+def canvas_library(
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+    q: str = "",
+    ready_limit: int = 100,
+    ready_offset: int = 0,
+    not_ready_limit: int = 50,
+    not_ready_offset: int = 0,
+):
+    """فهرست آهنگ‌های دارای Canvas آماده و آهنگ‌های بدون Canvas برای کلاینت."""
+    _auth(x_api_key)
+    if not (STREAMFLIX_BASE_URL and STREAMFLIX_CANVAS_API_KEY and WORKER):
+        raise HTTPException(status_code=503, detail="Canvas روی سرور تنظیم نشده است.")
+    get_list = getattr(WORKER, "streamflix_canvas_list", None)
+    if not callable(get_list):
+        raise HTTPException(status_code=503, detail="worker.py از فهرست Canvas پشتیبانی نمی‌کند.")
+    query = str(q or "").strip()[:80]
+    ready_limit = max(1, min(500, int(ready_limit or 100)))
+    ready_offset = max(0, int(ready_offset or 0))
+    not_ready_limit = max(1, min(200, int(not_ready_limit or 50)))
+    not_ready_offset = max(0, int(not_ready_offset or 0))
+    try:
+        ready = get_list(
+            STREAMFLIX_BASE_URL, STREAMFLIX_CANVAS_API_KEY,
+            "ready", ready_limit, ready_offset, query, True,
+        )
+        not_ready = get_list(
+            STREAMFLIX_BASE_URL, STREAMFLIX_CANVAS_API_KEY,
+            "not_ready", not_ready_limit, not_ready_offset, query, True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=_redact(exc)) from None
+
+    def _block(payload: dict) -> dict:
+        items = [item for item in (payload.get("items") or []) if isinstance(item, dict)]
+        return {
+            "items": items,
+            "count": len(items),
+            "total": int(payload.get("total") or len(items)),
+            "limit": int(payload.get("limit") or len(items) or 0),
+            "offset": int(payload.get("offset") or 0),
+            "next_offset": int(payload.get("next_offset") or 0),
+        }
+
+    ready_block = _block(ready)
+    not_ready_block = _block(not_ready)
+    return {
+        "ok": True,
+        "version": VERSION,
+        "instance": INSTANCE,
+        "base": STREAMFLIX_BASE_URL,
+        "q": query,
+        "ready": ready_block,
+        "not_ready": not_ready_block,
+    }
 
 
 @app.get("/jobs")
