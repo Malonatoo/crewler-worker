@@ -21,3 +21,7 @@ services:
         sync: false
       - key: CREWLER_COOKIES_B64
         sync: false
+      - key: STREAMFLIX_BASE_URL
+        sync: false
+      - key: STREAMFLIX_CANVAS_API_KEY
+        sync: false

@@ -792,13 +792,25 @@ def download_canvas_segment(candidate: dict, workdir: Path, proxy: str = "", coo
                 "retries": _env_int("CREWLER_YT_RETRIES", 2, 0),
                 "fragment_retries": _env_int("CREWLER_YT_FRAGMENT_RETRIES", 2, 0),
                 "extractor_retries": _env_int("CREWLER_YT_EXTRACTOR_RETRIES", 1, 0),
+                "sleep_interval_requests": _env_float("CREWLER_YT_REQUEST_DELAY", 0.5),
                 "socket_timeout": 30,
                 "download_sections": [section],
             }
             if proxy:
                 options["proxy"] = proxy
             if cookies:
-                options["cookiefile"] = cookies
+                # Like _ydl_options: never let yt-dlp rewrite the shared cookie
+                # file; work on a throwaway copy per attempt.
+                cookies_path = cookies
+                source = Path(cookies)
+                try:
+                    if source.is_file():
+                        copy = workdir / f".cookies-canvas-{client or 'default'}.txt"
+                        shutil.copyfile(source, copy)
+                        cookies_path = str(copy)
+                except OSError:
+                    pass
+                options["cookiefile"] = cookies_path
             if client and "youtu" in url:
                 options["extractor_args"] = {"youtube": {"player_client": [client]}}
             js_runtimes = _js_runtime_options()
@@ -820,11 +832,18 @@ def download_canvas_segment(candidate: dict, workdir: Path, proxy: str = "", coo
             if kind == "rate_limited":
                 raise YtBlockedError("rate_limited", "یوتیوب دانلود Canvas را موقتاً محدود کرده است (rate-limit).", text[:240]) from exc
             if kind == "bot_check":
+                # May be specific to this video/client; try remaining attempts
+                # and let the caller try the next candidate.
                 bot_checks += 1
-                if bot_checks >= 2:
-                    raise YtBlockedError("bot_check", "یوتیوب نشست را برای دانلود Canvas نپذیرفت؛ کوکی یوتیوب منقضی است.", text[:240]) from exc
         if index < len(attempts) and retry_delay:
             time.sleep(retry_delay)
+    if bot_checks:
+        raise YtBlockedError(
+            "bot_check",
+            "یوتیوب این ویدیو را برای Canvas نپذیرفت (Sign in to confirm you're not a bot)؛ "
+            "کوکی یوتیوب کامل/معتبر نیست یا این ویدیو محدود شده است.",
+            " | ".join(errors[:2])[:240],
+        )
     raise RuntimeError("دانلود بخش Canvas ناموفق بود: " + " | ".join(errors[:3]))
 
 
@@ -873,6 +892,28 @@ def streamflix_canvas_pending(base: str, key: str, limit: int = 20, offset: int 
     if response.status_code != 200 or not payload.get("ok"):
         detail = payload.get("error") if isinstance(payload, dict) else ""
         raise RuntimeError(f"دریافت فهرست Canvas ناموفق بود ({response.status_code}): {detail or response.text[:200]}")
+    return payload
+
+
+def streamflix_canvas_stats(base: str, key: str) -> dict:
+    """آمار تعداد Canvasها بر اساس وضعیت در StreamFlix."""
+    base = clean(base).rstrip("/")
+    if not base:
+        raise RuntimeError("آدرس StreamFlix (STREAMFLIX_BASE_URL) تنظیم نشده است.")
+    if not clean(key):
+        raise RuntimeError("کلید Canvas (STREAMFLIX_CANVAS_API_KEY) تنظیم نشده است.")
+    response = _SESSION.get(
+        f"{base}/api/admin/canvas/stats",
+        headers={"X-API-Key": clean(key)},
+        timeout=30,
+    )
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code != 200 or not payload.get("ok"):
+        detail = payload.get("error") if isinstance(payload, dict) else ""
+        raise RuntimeError(f"دریافت آمار Canvas ناموفق بود ({response.status_code}): {detail or response.text[:200]}")
     return payload
 
 
@@ -1011,7 +1052,10 @@ def process_canvas_item(item: dict, options) -> dict:
             except YtBlockedError as exc:
                 blocked = exc
                 download_errors.append(clean(str(exc))[:200])
-                break
+                # rate-limit is global; bot-check may be specific to this video,
+                # so try the next candidate.
+                if exc.kind == "rate_limited":
+                    break
             except Exception as exc:
                 download_errors.append(clean(str(exc))[:200])
         if not downloaded:

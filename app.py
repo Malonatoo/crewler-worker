@@ -43,7 +43,7 @@ import requests
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 
 
 def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
@@ -476,6 +476,16 @@ def _compact_result(result: dict) -> dict:
     }
     if result.get("message_id"):
         compact["message_id"] = result["message_id"]
+    if result.get("item_id") is not None:
+        compact["item_id"] = result.get("item_id")
+    if result.get("canvas_url"):
+        compact["canvas_url"] = str(result.get("canvas_url"))[:300]
+    if result.get("size_bytes"):
+        compact["size_bytes"] = int(result.get("size_bytes") or 0)
+    if result.get("score"):
+        compact["score"] = float(result.get("score") or 0)
+    if result.get("error_kind"):
+        compact["error_kind"] = str(result.get("error_kind"))
     return compact
 
 
@@ -523,6 +533,7 @@ def _run_canvas_job(job: dict) -> None:
     )
     _set(job, state="running", started=time.time(), current=None)
     LOG.info("canvas job %s started: limit=%s offset=%s", job["id"], job.get("limit"), job.get("offset"))
+    block_streak = 0
     try:
         items = [item for item in (job.get("items") or []) if isinstance(item, dict)]
         if not items:
@@ -564,7 +575,7 @@ def _run_canvas_job(job: dict) -> None:
                 result.get("status"),
             )
             fatal_kind = str(result.get("error_kind") or "")
-            if fatal_kind in ("rate_limited", "bot_check"):
+            if fatal_kind == "rate_limited":
                 _set(
                     job,
                     state="error",
@@ -574,6 +585,32 @@ def _run_canvas_job(job: dict) -> None:
                     current=None,
                 )
                 return
+            if fatal_kind == "bot_check":
+                # A bot-check may be specific to one video; continue with the
+                # next song and only stop after several consecutive blocks.
+                block_streak += 1
+                if block_streak >= YT_BLOCK_LIMIT:
+                    _set(
+                        job,
+                        state="error",
+                        error=(
+                            f"یوتیوب {block_streak} ویدیوی Canvas پشت‌سرهم را نپذیرفت "
+                            "(Sign in to confirm you're not a bot)؛ کوکی یوتیوب معتبر/کامل نیست. "
+                            "از «سرور و ربات‌ها → کوکی یوتیوب سرور» کوکی تازه را آپلود کنید؛ "
+                            "سپس کار Canvas جدید ثبت کنید."
+                        ),
+                        error_kind=fatal_kind,
+                        finished=time.time(),
+                        current=None,
+                    )
+                    LOG.warning("canvas job %s stopped: youtube %s x%s", job["id"], fatal_kind, block_streak)
+                    return
+                LOG.warning(
+                    "canvas job %s item %s rejected by youtube (%s), trying next song (%s/%s)",
+                    job["id"], index, fatal_kind, block_streak, YT_BLOCK_LIMIT,
+                )
+            else:
+                block_streak = 0
             if ITEM_DELAY and index < len(items):
                 deadline = time.time() + ITEM_DELAY
                 while time.time() < deadline:
@@ -1202,6 +1239,79 @@ def create_canvas_job(
     JOB_QUEUE.put(job_id)
     LOG.info("canvas job %s queued: limit=%s offset=%s", job_id, req.limit, req.offset)
     return {"ok": True, "job_id": job_id, "state": "queued", "total": len(items)}
+
+
+@app.get("/canvas/status")
+def canvas_status(
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+):
+    """وضعیت Canvas برای برنامه: تنظیمات سرور، آمار StreamFlix و صف فعلی."""
+    _auth(x_api_key)
+    configured = bool(STREAMFLIX_BASE_URL and STREAMFLIX_CANVAS_API_KEY and WORKER and CANVAS_PROCESSOR)
+    result: dict = {
+        "ok": True,
+        "version": VERSION,
+        "instance": INSTANCE,
+        "configured": configured,
+        "base": STREAMFLIX_BASE_URL if STREAMFLIX_BASE_URL else "",
+        "seconds": CANVAS_SECONDS,
+        "size": CANVAS_SIZE,
+        "pending": None,
+        "pending_preview": [],
+        "stats": {},
+        "pending_error": "",
+        "stats_error": "",
+    }
+    if not configured:
+        missing = []
+        if not STREAMFLIX_BASE_URL:
+            missing.append("STREAMFLIX_BASE_URL")
+        if not STREAMFLIX_CANVAS_API_KEY:
+            missing.append("STREAMFLIX_CANVAS_API_KEY")
+        if not missing:
+            missing.append("worker.py/ffmpeg")
+        result["missing"] = missing
+        return result
+    get_pending = getattr(WORKER, "streamflix_canvas_pending", None)
+    get_stats = getattr(WORKER, "streamflix_canvas_stats", None)
+    if callable(get_pending):
+        try:
+            payload = get_pending(STREAMFLIX_BASE_URL, STREAMFLIX_CANVAS_API_KEY, 100, 0, False)
+            items = [item for item in (payload.get("items") or []) if isinstance(item, dict)]
+            result["pending"] = len(items)
+            result["pending_preview"] = [
+                {
+                    "id": item.get("id"),
+                    "title": str(item.get("title") or "")[:120],
+                    "artist": str(item.get("artist") or "")[:120],
+                }
+                for item in items[:5]
+            ]
+        except Exception as exc:  # noqa: BLE001
+            result["pending_error"] = _redact(exc)
+    if callable(get_stats):
+        try:
+            stats = get_stats(STREAMFLIX_BASE_URL, STREAMFLIX_CANVAS_API_KEY)
+            counts = stats.get("counts") if isinstance(stats, dict) else {}
+            result["stats"] = counts if isinstance(counts, dict) else {}
+        except Exception as exc:  # noqa: BLE001
+            result["stats_error"] = _redact(exc)
+    with LOCK:
+        canvas_jobs = [
+            job for job in JOBS.values() if job.get("kind") == "canvas"
+        ]
+        latest = max(canvas_jobs, key=lambda item: item.get("created") or 0, default=None)
+        if latest:
+            result["last_job"] = {
+                "id": latest.get("id"),
+                "state": latest.get("state"),
+                "done": latest.get("done"),
+                "total": latest.get("total"),
+                "created": latest.get("created"),
+                "summary": latest.get("summary") or {},
+                "error": str(latest.get("error") or "")[:300],
+            }
+    return result
 
 
 @app.get("/jobs")
