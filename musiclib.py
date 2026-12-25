@@ -35,8 +35,9 @@ def states_dir() -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
 
-USER_AGENT = "CrewlerBot/2.1"
+
 APPLE_RSS = "https://rss.applemarketingtools.com/api/v2/{country}/music/{feed}/{limit}/{kind}.json"
+APPLE_WEB_SEARCH = "https://music.apple.com/{country}/search"
 ITUNES_SEARCH = "https://itunes.apple.com/search"
 ITUNES_LOOKUP = "https://itunes.apple.com/lookup"
 SPOTIFY_API = "https://api.spotify.com/v1"
@@ -120,6 +121,16 @@ _TOKEN = {"value": "", "expires": 0.0}
 _SOUNDCLOUD_CLIENT = {"value": "", "expires": 0.0}
 _CACHE: dict[tuple, tuple[float, dict]] = {}
 _CACHE_TTL = 120.0
+_APPLE_CACHE_TTL = 300.0
+# اپل روی iTunes Search API تقریباً ۲۰ درخواست در دقیقه اجازه می‌دهد و بعد از آن
+# ۴۰۳ با بدنهٔ خالی برمی‌گرداند؛ درخواست‌ها را کمی فاصله می‌دهیم و نتیجه را کش می‌کنیم.
+_APPLE_PACE_LOCK = threading.Lock()
+_APPLE_NEXT_AT = 0.0
+_APPLE_MIN_INTERVAL = 1.0
+# وقتی iTunes جستجو را با ۴۰۳ رد کرد، مدتی مستقیم به مسیر وب Apple Music می‌رویم
+# تا هم پاسخ سریع باشد و هم سهمیهٔ اپل فرصت بازیابی داشته باشد.
+_APPLE_BLOCKED_UNTIL = 0.0
+_APPLE_BLOCK_COOLDOWN = 120.0
 _BROWSER_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
@@ -132,6 +143,10 @@ _BROWSER_HEADERS = {
 
 class MusicError(RuntimeError):
     """خطای قابل نمایش برای منابع موسیقی."""
+
+
+class AppleSearchBlocked(MusicError):
+    """جستجوی متنی iTunes با ۴۰۳ رد شد (محدودیت نرخ یا مسدود بودن مسیر)؛ مسیر وب Apple Music جایگزین می‌شود."""
 
 
 def _clean(value) -> str:
@@ -220,6 +235,50 @@ def _dedupe_items(rows: list[dict], *, kind: str = "") -> list[dict]:
     return result
 
 
+def _response_host(response: requests.Response) -> str:
+    try:
+        return (urlparse(str(getattr(response, "url", "") or "")).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_apple_rate_limit(response: requests.Response) -> bool:
+    """اپل هنگام زیاد شدن نرخ درخواست‌ها ۴۰۳ با بدنهٔ خالی برمی‌گرداند."""
+    if getattr(response, "status_code", 0) != 403:
+        return False
+    if not _response_host(response).endswith("apple.com"):
+        return False
+    try:
+        return not (response.text or "").strip()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _pace_apple(url: str) -> None:
+    """فاصلهٔ زمانی بین تماس‌های مستقیم با iTunes تا محدودیت نرخ اپل فعال نشود."""
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    if not host.endswith("itunes.apple.com"):
+        return
+    global _APPLE_NEXT_AT
+    with _APPLE_PACE_LOCK:
+        wait = _APPLE_NEXT_AT - time.time()
+        if wait > 0:
+            time.sleep(min(wait, _APPLE_MIN_INTERVAL))
+        _APPLE_NEXT_AT = time.time() + _APPLE_MIN_INTERVAL
+
+
+def _apple_blocked() -> bool:
+    return time.time() < _APPLE_BLOCKED_UNTIL
+
+
+def _note_apple_blocked() -> None:
+    global _APPLE_BLOCKED_UNTIL
+    _APPLE_BLOCKED_UNTIL = time.time() + _APPLE_BLOCK_COOLDOWN
+
+
 def _http_error(response: requests.Response) -> str:
     try:
         payload = response.json()
@@ -236,6 +295,8 @@ def _http_error(response: requests.Response) -> str:
     if response.status_code == 401:
         return "دسترسی رد شد؛ Client ID/Secret اسپاتیفای را بررسی کنید."
     if response.status_code == 403:
+        if _is_apple_rate_limit(response):
+            return "Apple موقتاً درخواست‌ها را محدود کرده است؛ چند لحظه بعد دوباره تلاش کنید."
         return "دسترسی به این سرویس از شبکهٔ فعلی مسدود شده است."
     if response.status_code == 404:
         return "موردی پیدا نشد."
@@ -248,22 +309,35 @@ def _http_error(response: requests.Response) -> str:
 def _get_json(url: str, params: dict | None = None, *, timeout: float = 25, retries: int = 3,
               headers: dict | None = None) -> dict:
     last: Exception | None = None
-    for attempt in range(max(1, retries)):
+    attempts = max(1, retries)
+    for attempt in range(attempts):
         try:
+            _pace_apple(url)
             response = _SESSION.get(url, params=params, timeout=timeout, headers=headers)
             if response.status_code == 200:
                 try:
                     return response.json()
                 except ValueError as exc:
                     raise MusicError("پاسخ سرویس قابل خواندن نبود.") from exc
+            rate_limited = _is_apple_rate_limit(response)
+            if rate_limited:
+                # ۴۰۳ خالی اپل یعنی محدودیت نرخ/دسترسی؛ تلاش دوباره فقط سهمیه را بدتر
+                # می‌کند و مسیر جایگزین (صفحهٔ وب Apple Music) سریع‌تر جواب می‌دهد.
+                _note_apple_blocked()
+                raise AppleSearchBlocked(_http_error(response))
             if response.status_code in (429, 500, 502, 503, 504):
                 last = MusicError(_http_error(response))
-                time.sleep(min(1.5 * (attempt + 1), 5))
+                if attempt + 1 < attempts:
+                    time.sleep(min(1.5 * (attempt + 1), 5))
                 continue
+            host = _response_host(response)
+            if response.status_code == 403 and host.endswith("apple.com"):
+                raise AppleSearchBlocked(_http_error(response))
             raise MusicError(_http_error(response))
         except requests.RequestException as exc:
             last = exc
-            time.sleep(min(1.5 * (attempt + 1), 4))
+            if attempt + 1 < attempts:
+                time.sleep(min(1.5 * (attempt + 1), 4))
     if isinstance(last, MusicError):
         raise last
     raise MusicError(f"اتصال به سرویس برقرار نشد: {last}")
@@ -418,6 +492,8 @@ def _apple_feed(name: str, country: str, limit: int) -> dict:
 
 def _apple_lookup(entity: str, term: str, country: str, limit: int,
                   *, by_id: bool = False) -> list[dict]:
+    if not by_id and _apple_blocked():
+        raise AppleSearchBlocked("Apple موقتاً درخواست‌ها را محدود کرده است؛ چند لحظه بعد دوباره تلاش کنید.")
     size = max(1, min(int(limit or APPLE_SEARCH_MAX), APPLE_SEARCH_MAX))
     params = {
         "entity": entity,
@@ -449,8 +525,164 @@ def _apple_lookup(entity: str, term: str, country: str, limit: int,
     return [row for row in rows if row.get("artistId") or row.get("artistName")]
 
 
+def _apple_web_artwork(raw: dict) -> str:
+    art = raw.get("artwork") if isinstance(raw.get("artwork"), dict) else {}
+    dictionary = art.get("dictionary") if isinstance(art.get("dictionary"), dict) else {}
+    url = str(dictionary.get("url") or "").strip()
+    if not url:
+        return ""
+    url = (url.replace("{w}", "600").replace("{h}", "600")
+              .replace("{f}", "jpg").replace("{c}", "bb"))
+    return _cover_url(url)
+
+
+def _apple_web_title(raw: dict) -> str:
+    title = raw.get("title")
+    if title:
+        return str(title)
+    for link in raw.get("titleLinks") or []:
+        if isinstance(link, dict) and link.get("title"):
+            return str(link["title"])
+    return ""
+
+
+def _apple_web_subtitle(raw: dict) -> str:
+    for link in raw.get("subtitleLinks") or []:
+        if isinstance(link, dict) and link.get("title"):
+            return str(link["title"])
+    return str(raw.get("subtitle") or "")
+
+
+def _apple_web_item(raw: dict) -> dict:
+    """یک آیتم صفحهٔ جستجوی وب Apple Music را به قالب داخلی تبدیل می‌کند."""
+    descriptor = raw.get("contentDescriptor")
+    descriptor = descriptor if isinstance(descriptor, dict) else {}
+    kind = str(descriptor.get("kind") or "").lower()
+    identifiers = descriptor.get("identifiers")
+    identifiers = identifiers if isinstance(identifiers, dict) else {}
+    item_id = str(identifiers.get("storeAdamID") or "").strip()
+    if not item_id:
+        match = re.search(r"(\d+)\s*$", str(raw.get("id") or ""))
+        item_id = match.group(1) if match else ""
+    if not item_id:
+        return {}
+    title = _clean(_apple_web_title(raw))
+    artist = _clean(_apple_web_subtitle(raw))
+    cover = _apple_web_artwork(raw)
+    url = str(descriptor.get("url") or "")
+    if kind == "song":
+        try:
+            duration = int(raw.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        if duration > 10000:  # احتمالاً میلی‌ثانیه است
+            duration //= 1000
+        return _base_item(
+            provider="apple", provider_label="Apple Music", kind="track",
+            item_id=item_id, title=title, artist=artist, duration=duration,
+            cover=cover, url=url,
+        )
+    if kind == "album":
+        try:
+            total = int(raw.get("trackCount") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        return _base_item(
+            provider="apple", provider_label="Apple Music", kind="album",
+            item_id=item_id, title=title, artist=artist, cover=cover, url=url,
+            expandable=True, total=total,
+        )
+    return {}
+
+
+def apple_web_search(query: str, country: str = "us") -> dict:
+    """جستجوی وب Apple Music (صفحهٔ music.apple.com/…/search) به‌عنوان مسیر جایگزین.
+
+    وقتی iTunes Search API با ۴۰۳ پاسخ می‌دهد (محدودیت نرخ یا مسدود بودن IP)،
+    نتایج از دادهٔ سریال‌شدهٔ همین صفحهٔ عمومی گرفته می‌شود: آلبوم‌ها، آهنگ‌ها
+    و خواننده‌ها (حدود ۲۱ مورد از هرکدام). خروجی: ``albums``/``tracks``/``artists``.
+    """
+    country = (country or "us").lower()
+    url = APPLE_WEB_SEARCH.format(country=country)
+    try:
+        response = _SESSION.get(
+            url,
+            params={"term": query},
+            headers=_BROWSER_HEADERS,
+            timeout=25,
+        )
+    except requests.RequestException as exc:
+        raise MusicError(f"اتصال به Apple Music برقرار نشد: {exc}") from exc
+    if response.status_code != 200:
+        raise MusicError(_http_error(response))
+    html = (response.content or b"").decode("utf-8", errors="replace")
+    match = re.search(
+        r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', html, re.S
+    )
+    if not match:
+        raise MusicError("نتیجهٔ جستجوی Apple Music در صفحه پیدا نشد.")
+    try:
+        payload = json.loads(match.group(1))
+    except ValueError as exc:
+        raise MusicError("پاسخ Apple Music قابل خواندن نبود.") from exc
+    sections: list[dict] = []
+    pages = payload.get("data") if isinstance(payload, dict) else None
+    for page in pages or []:
+        data = page.get("data") if isinstance(page, dict) else None
+        if isinstance(data, dict):
+            sections.extend(data.get("sections") or [])
+    albums: list[dict] = []
+    tracks: list[dict] = []
+    artists: list[dict] = []
+    seen: set[str] = set()
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        section_kind = str(section.get("itemKind") or "")
+        if section_kind == "bubbleLockup":
+            for raw in section.get("items") or []:
+                if not isinstance(raw, dict):
+                    continue
+                descriptor = raw.get("contentDescriptor")
+                descriptor = descriptor if isinstance(descriptor, dict) else {}
+                if str(descriptor.get("kind") or "").lower() != "artist":
+                    continue
+                name = _clean(raw.get("title") or "")
+                identifiers = descriptor.get("identifiers")
+                identifiers = identifiers if isinstance(identifiers, dict) else {}
+                artist_id = str(identifiers.get("storeAdamID") or "")
+                if not name or not artist_id or ("artist", artist_id) in seen:
+                    continue
+                seen.add(("artist", artist_id))
+                artists.append({
+                    "id": artist_id,
+                    "name": name,
+                    "url": str(descriptor.get("url") or ""),
+                })
+            continue
+        if section_kind not in ("trackLockup", "squareLockup"):
+            continue
+        for raw in section.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            item = _apple_web_item(raw)
+            if not item:
+                continue
+            key = (item["kind"], item["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            if item["kind"] == "album":
+                albums.append(item)
+            elif item["kind"] == "track":
+                tracks.append(item)
+    return {"albums": albums, "tracks": tracks, "artists": artists}
+
+
 def _apple_artist_id(query: str, country: str) -> str:
     """اگر عبارت جستجو نام یک خواننده باشد شناسهٔ او را برمی‌گرداند."""
+    if _apple_blocked():
+        return ""
     try:
         rows = _apple_lookup("musicArtist", query, country, 10)
     except MusicError:
@@ -476,23 +708,12 @@ def _apple_artist_id(query: str, country: str) -> str:
 
 def _apple_search_all(query: str, country: str, limit: int, mode: str) -> dict:
     cap = _search_limit(limit)
-    albums: list[dict] = []
-    tracks: list[dict] = []
-    warning = ""
     want_albums = mode in ("all", "album")
     want_tracks = mode in ("all", "track")
-    term_albums: list[dict] = []
-    term_tracks: list[dict] = []
-    if want_albums:
-        try:
-            term_albums = _apple_lookup("album", query, country, cap)
-        except MusicError as exc:
-            warning = f"آلبوم‌های Apple در دسترس نبودند: {exc}"
-    if want_tracks:
-        try:
-            term_tracks = _apple_lookup("song", query, country, cap)
-        except MusicError as exc:
-            warning = (warning + " " if warning else "") + f"آهنگ‌های Apple در دسترس نبودند: {exc}"
+    warning_parts: list[str] = []
+    # ترتیب تماس‌ها: اول شناسهٔ خواننده (۱ تماس)؛ اگر پیدا شد آلبوم‌ها/آهنگ‌های
+    # خودش با lookup گرفته می‌شوند و جستجوی متنی تکراری انجام نمی‌شود تا سهمیهٔ
+    # محدود iTunes (حدود ۲۰ تماس در دقیقه) هدر نرود.
     artist_id = _apple_artist_id(query, country)
     lookup_albums: list[dict] = []
     lookup_tracks: list[dict] = []
@@ -501,24 +722,55 @@ def _apple_search_all(query: str, country: str, limit: int, mode: str) -> dict:
             lookup_albums = _apple_lookup(
                 "album", artist_id, country, APPLE_SEARCH_MAX, by_id=True
             )
-        except MusicError:
-            pass
+        except MusicError as exc:
+            warning_parts.append(f"آلبوم‌های Apple در دسترس نبودند: {exc}")
     if artist_id and want_tracks:
         try:
             lookup_tracks = _apple_lookup(
                 "song", artist_id, country, APPLE_SEARCH_MAX, by_id=True
             )
-        except MusicError:
-            pass
+        except MusicError as exc:
+            warning_parts.append(f"آهنگ‌های Apple در دسترس نبودند: {exc}")
     # اگر نام دقیقاً یک خوانندهٔ شناخته‌شده باشد، lookup او (آلبوم/آهنگ‌های
     # واقعی) را اول می‌آوریم. برای جستجوی نام آهنگ، نتایج متنی اولویت دارند.
     strong_artist = len(lookup_albums) >= 2 or len(lookup_tracks) >= 5
+    term_albums: list[dict] = []
+    term_tracks: list[dict] = []
+    blocked: AppleSearchBlocked | None = None
+    if want_albums and not (strong_artist and lookup_albums):
+        try:
+            term_albums = _apple_lookup("album", query, country, cap)
+        except AppleSearchBlocked as exc:
+            blocked = exc
+        except MusicError as exc:
+            warning_parts.append(f"آلبوم‌های Apple در دسترس نبودند: {exc}")
+    if blocked is None and want_tracks and not (strong_artist and lookup_tracks):
+        try:
+            term_tracks = _apple_lookup("song", query, country, cap)
+        except AppleSearchBlocked as exc:
+            blocked = exc
+        except MusicError as exc:
+            warning_parts.append(f"آهنگ‌های Apple در دسترس نبودند: {exc}")
+    if blocked is not None:
+        # iTunes Search API جواب ۴۰۳ داد؛ صفحهٔ عمومی جستجوی وب Apple Music را امتحان کن.
+        try:
+            web = apple_web_search(query, country)
+        except MusicError as exc:
+            if want_albums:
+                warning_parts.append(f"آلبوم‌های Apple در دسترس نبودند: {blocked} ({exc})")
+            if want_tracks:
+                warning_parts.append(f"آهنگ‌های Apple در دسترس نبودند: {blocked} ({exc})")
+        else:
+            if want_albums and not term_albums:
+                term_albums = web.get("albums") or []
+            if want_tracks and not term_tracks:
+                term_tracks = web.get("tracks") or []
     albums = (lookup_albums + term_albums) if strong_artist else (term_albums + lookup_albums)
     tracks = (lookup_tracks + term_tracks) if strong_artist else (term_tracks + lookup_tracks)
     albums = _dedupe_items(albums, kind="album")[:cap if want_albums else 0]
     tracks = _dedupe_items(tracks, kind="track")[:cap if want_tracks else 0]
     return _search_bundle(
-        f"جستجوی Apple Music: {query}", albums, tracks, warning, query,
+        f"جستجوی Apple Music: {query}", albums, tracks, " ".join(warning_parts), query,
         rank=not strong_artist,
     )
 
@@ -1435,6 +1687,13 @@ def search(provider: str, query: str, country: str = "us", limit: int = 25,
         mode = "all"
     if len(query) < 2:
         return {"ok": False, "error": "عبارت جستجو کوتاه است.", "items": []}
+    cache_key = ("search", provider, _match_text(query), (country or "us").lower(), int(limit or 0), mode)
+    cached = _CACHE.get(cache_key)
+    ttl = _APPLE_CACHE_TTL if provider == "apple" else _CACHE_TTL
+    if cached and time.time() - cached[0] < ttl:
+        result = dict(cached[1])
+        result["cached"] = True
+        return result
     try:
         if provider == "spotify":
             if not spotify_ready(config):
@@ -1454,6 +1713,11 @@ def search(provider: str, query: str, country: str = "us", limit: int = 25,
             result = _apple_search_all(query, country, limit, mode)
     except MusicError as exc:
         return {"ok": False, "error": str(exc), "items": []}
+    # فقط نتیجهٔ کامل کش می‌شود؛ نتیجهٔ ناقص/دارای هشدار (مثلاً محدودیت موقت
+    # اپل) کش نمی‌شود تا جستجوی بعدی بتواند دوباره تلاش کند.
+    if result.get("ok") and not result.get("warning"):
+        result["cached"] = False
+        _CACHE[cache_key] = (time.time(), dict(result))
     return result
 
 
@@ -1463,6 +1727,13 @@ def expand(provider: str, kind: str, item_id: str, country: str = "us",
     item_id = str(item_id or "").strip()
     if not item_id:
         return {"ok": False, "error": "شناسهٔ محتوا خالی است.", "items": []}
+    cache_key = ("expand", provider, str(kind or ""), item_id, (country or "us").lower())
+    cached = _CACHE.get(cache_key)
+    ttl = _APPLE_CACHE_TTL if provider == "apple" else _CACHE_TTL
+    if cached and time.time() - cached[0] < ttl:
+        result = dict(cached[1])
+        result["cached"] = True
+        return result
     try:
         if provider == "spotify":
             if not spotify_ready(config):
@@ -1491,6 +1762,8 @@ def expand(provider: str, kind: str, item_id: str, country: str = "us",
             result["title"] = "آهنگ‌های آلبوم"
     except MusicError as exc:
         return {"ok": False, "error": str(exc), "items": []}
+    if result.get("ok"):
+        _CACHE[cache_key] = (time.time(), dict(result))
     return result
 
 
